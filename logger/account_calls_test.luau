@@ -1,0 +1,28 @@
+local players = game:GetService("Players")
+local player = players.LocalPlayer
+local function fails(text, fn, ...)
+    local ok, e = pcall(fn, ...)
+    assert(not ok and string.find(tostring(e),text,1,true), tostring(e))
+end
+assert(not player:IsFriendsWithAsync(player.UserId))
+assert(not player:IsInGroup(0) and player:GetRoleInGroupAsync(-1) == "Guest")
+assert(player:GetRankInGroup(0) == 0)
+local a = player:GetFriendsInServerAsync()
+a[1] = 1
+assert(#player:GetFriendsInServerAsync() == 0 and #player:GetFriendsOnlineAsync(0) == 0)
+fails("backend server", player.LoadCharacterAsync, player)
+fails("AvatarRules", player.LoadCharacterWithAvatarRulesAsync, player, {})
+fails("backend server", player.LoadCharacterWithAvatarRulesAsync, player, {AvatarRules={AvatarBodyRules={}}})
+fails("StreamingEnabled", player.RequestStreamAroundAsync, player, Vector3.zero)
+fails("invalid userId", players.GetHumanoidDescriptionFromUserIdAsync, players, -1)
+local result = table.pack(players:GetUserThumbnailAsync(-2, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150))
+assert(result.n == 3 and result[1] == "rbxthumb://type=AvatarHeadShot&id=-2&w=150&h=150")
+assert(result[2] == false and result[3] == false)
+local b = game:GetService("BadgeService")
+local uid = player.UserId
+assert(not b:UserHasBadgeAsync(uid,0) and #b:GetUserBadgesAsync(uid,{0}) == 0)
+fails("more than 10 badges", b.CheckUserBadgesAsync, b, uid, table.create(11,0))
+fails("more than 100 badges", b.GetUserBadgesAsync, b, uid, table.create(101,0))
+fails("numeric", b.GetUserBadgesAsync, b, uid, {"bad"})
+fails("local player", b.UserHasBadgeAsync, b, uid-99, 0)
+print("QA", "account calls ok")

@@ -1,228 +1,82 @@
-<div align="center">
+# luaRE 2.0.0
 
-# luaRE
+Read Lua and Luau source, follow branches, and inspect what ran.
 
-### A reverse-engineering workbench for Lua
+![luaRE showing a Luau program and its control flow](docs/workbench.png)
 
-Static flow recovery, Graphs view, XREF analysis, runtime tracing,
-live debugging, and non-destructive patch drafting in one local HTML workspace.
+## Installation
 
-</div>
+The desktop, native logger, isolated workers and Discord bot live in this repository. Run commands from the repository root.
 
-> [!NOTE]
-> luaRE is an analysis tool for readable and obfuscated Lua source.
+### Windows
 
-## Highlights
+Install Python 3.12 or newer. For the full build, install CMake 3.20+, Ninja, a C++17 toolchain with a Windows SDK, and an x86-64 Linux distribution under WSL2. Set that distribution as the WSL default. In Ubuntu, install the worker dependencies once.
 
-| | Capability | What it provides |
-|---|---|---|
-| `@` | Execution-aware anchors | Deterministic statement IDs ordered by first expected runtime visitation |
-| ◇ | Control-flow graph | Function-scoped, draggable basic blocks with pan, zoom, paging, and source jumps |
-| ↔ | XREF analysis | Definitions, reads, writes, calls, strings, renames, comments, and bookmarks |
-| ▶ | Live debugger | Breakpoints, step into/over/out, restart, run-to-cursor, locals, upvalues, and call stack |
-| ✎ | Runtime editing | Change paused locals and upvalues with Lua literal expressions |
-| ⧉ | Patch workspace | Edit a browser-only draft and download it without touching the input file |
-
-luaRE uses only the Python standard library for static analysis and HTML
-generation. A Lua interpreter is required only for tracing and live debugging.
-
-## Quick start
-
-Requirements:
-
-- Python 3.10 or newer
-- A PUC Lua interpreter for dynamic analysis; current development is tested with Lua 5.3
-
-Generate the annotated Lua file and standalone workbench:
-
-```bash
-python lua_flow.py input.lua --html
+```sh
+sudo apt update
+sudo apt install build-essential python3 libicu-dev libzstd-dev libgcrypt20
 ```
 
-Launch the live debugger GUI:
+Then run the following in PowerShell. The first command creates a local virtual environment, installs the desktop packages, verifies Luau 0.747, builds the native logger and tests both isolated workers.
 
-```bash
-python lua_flow.py input.lua --gui
+```powershell
+.\install.cmd
+.\start.cmd
 ```
 
-The browser opens the local workbench automatically. Keep the terminal process
-running while debugging. Use `--no-browser` to print the URL without opening it,
-or `--host` / `--port` to change the default `127.0.0.1:8765` endpoint.
+For source browsing and saved reports, run `.\install.cmd --desktop` and then `.\start.cmd`. You can add components later.
 
-> [!WARNING]
-> Dynamic analysis executes the target Lua program. luaRE is not a security
-> sandbox. Run unknown or hostile samples inside a disposable VM or container.
+| Command | Component |
+| --- | --- |
+| `.\install.cmd --desktop` | Desktop and Python dependencies in `.venv` |
+| `.\install.cmd --native` | Luau syntax checker, inspector and trusted logger |
+| `.\install.cmd --isolated` | Isolated Luau and Lua 5.3 workers |
 
-## Analysis modes
+### Linux
 
-| Command | Mode | Result |
-|---|---|---|
-| `python lua_flow.py input.lua --html` | Static | Annotated Lua and standalone HTML workbench |
-| `python lua_flow.py input.lua --trace --html` | Recorded trace | Executes to completion and embeds replayable runtime events |
-| `python lua_flow.py input.lua --debug-cli --html` | Terminal debugger | Pauses and controls the real Lua process from the terminal |
-| `python lua_flow.py input.lua --gui` | Live GUI debugger | Serves the workbench with asynchronous process control |
-| `python lua_flow.py input.lua --html --project` | Persistent project | Creates or refreshes analysis while preserving user annotations |
+On x86-64 Linux, install Python 3.12+, venv, CMake, Ninja, a C++17 toolchain, the worker dependencies above and a [pywebview backend](https://pywebview.flowrl.com/guide/installation.html).
 
-Useful trace options:
-
-```bash
-python lua_flow.py input.lua --trace --html \
-  --lua lua \
-  --trace-timeout 10 \
-  --max-events 20000 \
-  --script-arg value
+```sh
+python3 install.py
+.venv/bin/python luare.py
 ```
 
-## Live debugger
+`install.py` accepts the same component flags as `install.cmd`. The [build guide](docs/build.md) covers local archives, updates and tests.
 
-The Debug Trace workspace combines source, current instruction, breakpoint
-gutter, current-frame variables, call stack, console output, and event history.
+## First run
 
-| Key | Action |
-|---|---|
-| `F2` | Restart the target and restore line breakpoints |
-| `F4` | Run to the selected source line |
-| `F5` | Continue until a breakpoint, input request, or exit |
-| `F7` | Step into |
-| `F8` | Step over |
-| `F9` | Toggle a line breakpoint |
-| `Shift+F11` | Step out |
-| `↑` / `↓` | Move through recorded events |
+1. Select **Open example** or press **Ctrl+O** to open a file. Opening source does not execute it.
+2. Explore a function in the graph or search with **Ctrl+K**.
+3. To observe the bundled example, open **Logger**, select **Isolated · Luau** and confirm the run.
+4. Switch between **Clean** for visible effects, **Detailed** for expressions and branches, and **Trace** for individual recorded operations.
 
-When the target calls `io.read()`, the debugger changes to **Waiting for input**.
-Enter text in the program-input field and press Enter or **Send Input**. This
-input is delivered to the target rather than interpreted as a debugger command.
+![Detailed view of the bundled example](docs/logger.png)
 
-While paused, **Current Locals** and **Current Upvalues** are pinned to the real
-active frame. Click **Edit** and enter a restricted-environment Lua expression:
+A trace shows the primary run and labels any simulated button replays separately. Long runs use bounded samples. Roblox APIs are simulated and some calls remain unresolved. Keep the JSONL export if you want to inspect the run again.
 
-```lua
-42
-"patched"
-false
-nil
-{ status = "ok", count = 3 }
-```
+## Execution safety
 
-Live mode keeps private references to the original debug functions. Ordinary
-Lua-level `debug.gethook()` checks see no controller hook, and target calls to
-`debug.sethook()` cannot remove it. This is compatibility-oriented concealment,
-not complete protection against native modules, timing checks, OS inspection,
-or separately loaded debug libraries.
+**The desktop Logger starts in Isolated · Luau.** Tracing executes the script. Opening source, checking syntax and reading a saved trace do not execute the script.
 
-### Terminal commands
+| Entry point | Where the script runs |
+| --- | --- |
+| **Isolated · Luau**, **Isolated · Lua 5.3** | A dedicated Linux worker under Linux or WSL2 |
+| **Explore branches** | Isolated Luau workers |
+| Discord `/luare trace` | Isolated workers only, disabled until you allow specific users |
+| **Trusted · Luau**, **Trusted · Lua 5.3**, native `logger.cmd trace` and live debugging | Local processes without the Linux isolation policy. Use trusted code only. |
 
-The terminal frontend accepts:
+Isolated execution requires Linux or WSL2 with Landlock ABI 3+ enabled. Both isolated workers apply [system call filtering](https://docs.kernel.org/userspace-api/seccomp_filter.html) and resource limits before reading the script. They block file opens, network connections and process creation. If a worker is missing or isolation setup fails, the run stops. luaRE never switches an isolated request to Trusted mode.
 
-```text
-s / step       n / over       o / out       c / continue
-break N        clear N        locals        q / quit
-```
+The policy applies to the worker. Local plugins and the desktop app run with your account's permissions. For suspected malware, use a disposable offline VM as an additional boundary. Reports can include source, URLs and literal values. See [worker limits and verification](logger/README.md#isolated-workers).
 
-## Workbench views
+## Tools
 
-| View | Purpose |
-|---|---|
-| **Source** | Original source order with anchors and control-flow annotations |
-| **Execution Flow** | Statements rearranged by deterministic runtime-first `@` order |
-| **Graph** | Basic-block CFG with scope selection, drag, pan, zoom, and fit |
-| **Analysis** | Searchable function, variable, call, and string XREF index |
-| **Patch** | Side-by-side original and browser-only patched draft |
-| **Debug Trace** | Recorded replay or live source-level debugger |
+- [Trace guide](docs/traces.md) covers branches, limits, replay and the optional Lua debugger.
+- [Discord bot](discord-bot/README.md) posts observed code in the requesting channel. Use `/luare trace` with `output:full` to include JSONL and HTML in a ZIP.
+- [Plugins](plugins/README.md) includes the bundled Lua source transforms.
+- [Logger reference](logger/README.md) covers native commands, resource limits and event fields.
+- [Development tools](tools/README.md) covers benchmarks, API data and Studio comparisons.
 
-Navigation links connect concrete destinations across views:
+## License
 
-| Anchor | Meaning |
-|---|---|
-| `@0x...` | Logical statement |
-| `$0x...` | Callable symbol definition or call site |
-| `A0x...` | Call-evaluation step |
-| `C0x...` | Condition |
-| `E0x...` | Short-circuit evaluation step |
-| `L0x...` | Label or `goto` destination |
-
-Click a graph node or anchor to jump to source. Use **Backspace** or **Alt+Left**
-to return to the previous location.
-
-## Patch workflow
-
-The Patch view never modifies the input file:
-
-```text
-Original source ──► browser draft ──► Save .patched.lua
-```
-
-- Drafts persist in browser local storage.
-- Same-line edits are previewed in Source, Execution Flow, Graph, and Debug.
-- `Ctrl+S` or **Save .patched.lua** downloads the completed draft.
-- Adding or removing lines invalidates existing source/anchor mappings; download
-  the draft and run luaRE again to rebuild exact CFG and XREF data.
-- A patch draft does not alter an already running Lua process. Runtime local and
-  upvalue editing is a separate debugger feature.
-
-## Projects and outputs
-
-`--project` writes `input.luare.json`. Re-running analysis refreshes CFG and XREF
-data while preserving display renames, symbol comments, statement comments,
-bookmarks, and graph-layout fields. Projects can also be imported or exported
-from the Analysis view.
-
-| File | Contents |
-|---|---|
-| `input.flow.lua` | Navigation-friendly annotated Lua |
-| `input.flow.html` | Standalone interactive workbench or saved trace replay |
-| `input.trace.json` | Runtime call, return, line, stack, and value snapshots |
-| `input.luare.json` | Persistent analysis database and user annotations |
-| `input.patched.lua` | Optional browser patch export |
-
-## What the analyzer understands
-
-- `if`, `elseif`, `else`, loops, `repeat` / `until`, `break`, and `return`
-- Function declarations and assigned functions such as `local f = function()`
-- Function-local `goto` and deterministic `::label::` destinations
-- Semicolon-separated and compact one-line statements
-- Top-level `and` / `or` short-circuit condition steps
-- Nested calls, duplicate call sites, and per-call evaluation anchors
-- Unspecified sibling argument order without inventing false sequencing
-- Runtime-first numbering across known function calls
-- Straight-line CFG coalescing into basic blocks
-- Source-line provenance and stable structure-derived IDs
-
-## Crackme sample
-
-[`example.lua`](./example.lua) is an intentionally layered input-driven sample.
-Its expected serial is not stored as plaintext; validation uses an indirect
-dispatcher, byte permutation, rolling state, arithmetic guards, and decoy
-handlers. It is useful for exercising graph recovery, stepping, input handling,
-breakpoints, and runtime value editing.
-
-```bash
-python lua_flow.py example.lua --gui
-```
-
-## Current limitations
-
-luaRE currently uses a lightweight structural tokenizer rather than a complete
-Lua grammar and IR. It is useful for ordinary source and first-pass reverse
-engineering, but pathological generated syntax and deeply nested expression
-semantics should eventually move to a real AST frontend.
-
-The live debugger is source-line based through `debug.sethook`:
-
-- Multiple logical statements on one physical line can share a runtime event.
-- C functions do not expose internal Lua line events.
-- Raw Lua VM registers are not available; locals and upvalues are the current
-  source-level equivalent.
-- Native anti-debugging and full LuaJIT behavior require a custom VM backend.
-
-The codebase keeps the annotation and viewer formats separate from the frontend
-so a future parser, bytecode frontend, or custom Lua VM can replace the current
-tokenizer without redesigning the workbench.
-
-## Development
-
-Run the test suite:
-
-```bash
-python -m unittest
-```
+luaRE is licensed under the [MIT License](LICENSE). Bundled components retain their own notices. See [third-party notices](THIRD_PARTY.md).

@@ -1,0 +1,25 @@
+<section class="view" id="luau-view">
+<div id="event-actions">
+<button id="check-luau" hidden title="Compile the original source without running it">Check syntax</button>
+<select id="trace-mode" hidden aria-label="Trace mode"><option value="summary">Summary</option><option value="flow">Every step</option></select>
+<button id="trace-luau" hidden title="Execute trusted code after confirmation">Run trace…</button>
+<button id="explore-luau" hidden title="Replay in up to eight isolated Luau workers using different scalar arguments and seeds">Explore branches</button>
+<button id="stop-luau" hidden>Stop</button>
+<button id="import-events" title="Select up to 8 JSONL traces of the same source to combine branch coverage">Import JSONL</button><input id="event-file" multiple hidden type="file" accept=".jsonl,.ndjson,.json">
+<button id="save-events" disabled>Export</button><button id="copy-activity" disabled>Copy activity</button><span id="event-status" role="status"></span>
+</div>
+<section id="trace-live" hidden aria-label="Live trace"><div class="section-label">Latest activity</div><div id="trace-tail"></div></section>
+<div id="event-layout"><section id="event-pane">
+<div id="event-filter"><div id="code-levels" role="group" aria-label="Output detail" hidden>
+<button data-level="clean" aria-pressed="false" title="Visible effects and output">Clean</button>
+<button data-level="detailed" aria-pressed="false" title="Observed calls, expressions, results and branches">Detailed</button>
+<button data-level="trace" aria-pressed="false" title="Captured operations with source and VM locations">Trace</button>
+</div><select id="event-type" aria-label="Event type"><optgroup label="Output"><option value="clean">Clean</option><option value="detailed">Detailed</option><option value="trace">Trace</option></optgroup><option value="static" disabled>Static paths</option><option value="projection" disabled>VM code · inferred</option><option value="output-flow" disabled>Output flow</option><option value="fragments" disabled>VM fragments</option><option value="vm" disabled>VM flow</option><option value="decompiled" disabled>Decompiled</option><option value="code">Observed code</option><option value="path">Observed path</option><option value="control">Control flow</option><option value="structured">Structured trace</option><option value="conditions">Comparisons</option><option value="result-tests">Comparisons around API calls</option><option value="calculations">Calculations</option><option value="activity" selected>Activity</option><option value="compact">Compact activity</option><option value="recent">Last activity</option><option value="external">External calls</option><option value="tasks">Tasks</option><option value="callbacks">Callbacks</option><option value="calls">Luau calls</option><option value="connections">Connections</option><optgroup label="Jump sites"><option value="branches">Branches</option><option value="single">One edge seen</option><option value="both">Both edges seen</option><option value="backward">Backward jumps</option><option value="unconfirmed">Unconfirmed</option></optgroup><option value="lines">Source steps</option><option value="issues">Errors &amp; limits</option><option value="all">All events</option></select><button id="path-toggle" hidden aria-pressed="false" title="Show comparisons in execution order">Path</button><button id="flow-toggle" hidden aria-pressed="false" title="Reconstruct observed branches and loops">Flow</button><input id="event-query" type="search" aria-label="Filter events" placeholder="Filter events"><span id="event-count"></span></div>
+<textarea id="trace-code" aria-label="Observed Luau code" readonly hidden spellcheck="false" wrap="off"></textarea>
+<div id="event-list"><div class="event-empty">Open a JSONL trace or check the original source.<br>Run trace executes code and requires confirmation.</div></div>
+</section><section id="event-context"><div class="section-label"><span id="event-heading">Original source</span><select id="stack-frame" aria-label="Observed stack" hidden></select><button id="expand-run" hidden></button><button id="frame-call" hidden title="Activity recorded inside this invocation, including nested calls on this thread"></button><button id="same-site" hidden></button><button id="stack-definition" hidden></button></div><div id="event-source"></div></section></div>
+<dialog id="blocked-preview" aria-labelledby="blocked-title">
+<header><strong id="blocked-title">Blocked loadstring</strong><span id="blocked-size"></span><button id="close-blocked" type="button" autofocus>Close</button></header>
+<textarea id="blocked-content" aria-label="Blocked string preview" readonly spellcheck="false" wrap="off"></textarea>
+</dialog>
+</section>

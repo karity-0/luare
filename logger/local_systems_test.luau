@@ -1,0 +1,30 @@
+local stats=game:GetService("Stats")
+assert(stats:GetTotalMemoryUsageMb()>0 and stats:GetMemoryUsageMbForTag(Enum.DeveloperMemoryTag.LuaHeap)>=0)
+assert(not pcall(stats.GetMemoryUsageMbForTag,stats,{}))
+local obj=Instance.new("Folder")
+local count=stats.InstanceCount
+obj.Parent=workspace
+assert(stats.InstanceCount==count+1)
+obj:Destroy()
+assert(stats.InstanceCount==count)
+local m=Instance.new("Model",workspace)
+local a=Instance.new("Part",m)local b=Instance.new("Part",workspace)
+a.Size=Vector3.one b.Size=Vector3.one b.Position=Vector3.yAxis
+workspace:JoinToOutsiders({m},Enum.JointCreationMode.Surface)
+assert(#a:GetJoints()==1 and a:GetJoints()[1].ClassName=="Weld")
+workspace:UnjoinFromOutsiders({m})
+assert(#a:GetJoints()==0)
+local w=Instance.new("WeldConstraint",a)w.Part0=a w.Part1=b
+workspace:UnjoinFromOutsiders({a})
+assert(w.Parent==a)
+local s=Instance.new("Sound")s.Volume=0
+game:GetService("SoundService"):PlayLocalSound(s)
+assert(not s.Playing)
+local g=game:GetService("GuiService")
+assert(not pcall(g.Select,g,Instance.new("Frame")))
+assert(not pcall(function()g.SelectedObject=Instance.new("TextButton")end))
+local r=Instance.new("RocketPropulsion",a)
+r.Target=b r:Fire() r:Abort()
+assert(r.MaxSpeed==30)
+m:Destroy() b:Destroy()
+print("QA","local systems ok")

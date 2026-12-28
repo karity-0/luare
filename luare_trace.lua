@@ -6,7 +6,15 @@ local target_source = "@" .. target
 local event_count = 0
 local call_depth = 0
 local live_mode = arg[3] == "--luare-live"
-local target_arg_start = live_mode and 4 or 3
+local guard_mode = live_mode and arg[4] == "--luare-guard"
+local snapshot_path = live_mode and os.getenv("LUARE_SNAPSHOT_PATH")
+local logger_profile = os.getenv("LUARE_LOGGER_PROFILE") or ""
+local decoded_enabled = logger_profile == "decoded"
+local behavior_enabled = logger_profile == "behavior" or logger_profile == "native"
+-- Run-to-completion logging has no source stepping or breakpoints.
+local logger_mode = live_mode and guard_mode and logger_profile ~= ""
+local pack_results = table.pack or function(...) return {n=select("#", ...), ...} end
+local target_arg_start = guard_mode and 5 or (live_mode and 4 or 3)
 local pause_mode = live_mode and "step" or "continue"
 local pause_depth = 0
 local breakpoints = {}
@@ -24,6 +32,23 @@ local real_loadstring = loadstring
 local real_setfenv = setfenv
 local real_pcall = pcall
 local real_io_read = io.read
+local real_io_open = io.open
+local real_io_popen = io.popen
+local real_io_write = io.write
+local real_os_execute = os.execute
+local real_os_remove = os.remove
+local real_os_rename = os.rename
+local real_loadfile = loadfile
+local real_dofile = dofile
+local real_require = require
+local real_package_loadlib = package and package.loadlib
+local open_native_env = rawget(_G, "__luare_open_env")
+rawset(_G, "__luare_open_env", nil)
+local unpack_values = table.unpack or unpack
+local approval_sequence = 0
+local decoded_stage_sequence = 0
+local decoded_stage_by_source = {[target_source]=0}
+local behavior_env, bindings, deleted, activate_observer
 
 local function json_string(value)
     return '"' .. value:gsub('[%z\1-\31\\"]', function(ch)
@@ -138,6 +163,197 @@ local function emit(event)
     event.seq = event_count
     io.stdout:write(event_prefix, json(event), "\n")
     io.stdout:flush()
+end
+
+local function display_value(value)
+    local kind = type(value)
+    if kind == "string" then
+        local clipped = #value > 160 and value:sub(1, 160) .. "..." or value
+        return string.format("%q", clipped)
+    end
+    if kind == "number" or kind == "boolean" or kind == "nil" then return tostring(value) end
+    return "<" .. kind .. ">"
+end
+
+local function capture_decoded_chunk(callee, source, chunk_name)
+    if not (decoded_enabled or behavior_enabled) or type(source) ~= "string" then return end
+    local parent_stage, parent_source = 0, target_source
+    for level = 3, 16 do
+        local info = real_getinfo(level, "S")
+        if not info then break end
+        if decoded_stage_by_source[info.source] ~= nil then
+            parent_stage, parent_source = decoded_stage_by_source[info.source], info.source
+            break
+        end
+    end
+    decoded_stage_sequence = decoded_stage_sequence + 1
+    local stage_source = chunk_name or "=(load)"
+    if callee == "loadfile" or callee == "dofile" then stage_source = "@" .. tostring(chunk_name) end
+    decoded_stage_by_source[stage_source] = decoded_stage_sequence
+    emit({
+        event="decoded_chunk", stage_id=decoded_stage_sequence, parent_stage=parent_stage, parent_source=parent_source,
+        callee=callee, chunk_name=chunk_name, source=source, source_size=#source, depth=call_depth,
+    })
+end
+
+local function behavior_log(source, kind, line)
+    if behavior_enabled then
+        emit({event="behavior", behavior_kind=kind, behavior_source=source,
+              engine="lua53-native", line=line, depth=call_depth})
+    end
+end
+
+local function callsite()
+    local level = 3
+    while level < 16 do
+        local info = real_getinfo(level, "nSl")
+        if not info then break end
+        if info.source == target_source then
+            return info.currentline, info.name or (info.linedefined == 0 and "<chunk>" or "<anonymous>")
+        end
+        level = level + 1
+    end
+    return nil, nil
+end
+
+local function approval_gate(capability, callee, effect, ...)
+    approval_sequence = approval_sequence + 1
+    local request_id = approval_sequence
+    local arguments, rendered = {...}, {}
+    for index = 1, select("#", ...) do rendered[index] = display_value(arguments[index]) end
+    local line, function_name = callsite()
+    behavior_log(callee .. "(" .. table.concat(rendered, ", ") .. ")", "protected_call")
+    emit({
+        event="approval_required", paused=true, request_id=request_id,
+        capability=capability, callee=callee, arguments=rendered,
+        pseudo_source=callee .. "(" .. table.concat(rendered, ", ") .. ")",
+        effects={effect}, line=line, function_name=function_name, depth=call_depth,
+        stack=stack_at(4),
+    })
+    local decision, decided_id = coroutine.yield("__LUARE_APPROVAL__", request_id)
+    local approved = decision == "approve" and tonumber(decided_id) == request_id
+    emit({
+        event="approval_resolved", request_id=request_id,
+        decision=approved and "approved" or "denied", capability=capability,
+        callee=callee, line=line, function_name=function_name, depth=call_depth,
+    })
+    return approved
+end
+
+local function denied(callee)
+    return nil, callee .. " denied by luaRE approval policy"
+end
+
+local function install_guard()
+    os.execute = function(command)
+        if not approval_gate("process.execute", "os.execute", {kind="process", command=command}, command) then return denied("os.execute") end
+        return real_os_execute(command)
+    end
+    os.remove = function(path)
+        if not approval_gate("filesystem.delete", "os.remove", {kind="delete", target=path}, path) then return denied("os.remove") end
+        return real_os_remove(path)
+    end
+    os.rename = function(from, to)
+        if not approval_gate("filesystem.rename", "os.rename", {kind="rename", source=from, target=to}, from, to) then return denied("os.rename") end
+        return real_os_rename(from, to)
+    end
+    io.open = function(path, mode)
+        local actual_mode = mode or "r"
+        local writing = actual_mode:find("[wa+]") ~= nil
+        local capability = writing and "filesystem.write" or "filesystem.read"
+        if (writing or logger_mode) and not approval_gate(capability, "io.open", {kind="open", target=path, mode=actual_mode}, path, actual_mode) then
+            return denied("io.open")
+        end
+        return real_io_open(path, mode)
+    end
+    if real_io_popen then
+        io.popen = function(command, mode)
+            if not approval_gate("process.pipe", "io.popen", {kind="process", command=command, mode=mode or "r"}, command, mode) then return denied("io.popen") end
+            return real_io_popen(command, mode)
+        end
+    end
+    io.write = function(...)
+        if not approval_gate("stream.write", "io.write", {kind="write", target="default output"}, ...) then return denied("io.write") end
+        return real_io_write(...)
+    end
+    local lua53 = _VERSION == "Lua 5.3"
+    local argtype, argc, argerror = type, select, error
+    local function check_load_string(value, index)
+        local kind = argtype(value)
+        if value ~= nil and kind ~= "number" and kind ~= "string" then
+            argerror("bad argument #" .. index .. " to 'load' (string expected, got " .. kind .. ")", 3)
+        end
+    end
+    load = function(...)
+        local chunk, chunkname, mode, env = ...
+        -- Reject invalid calls before asking permission. Never invoke a reader here.
+        if lua53 then
+            check_load_string(mode, 3)
+            check_load_string(chunkname, 2)
+            local kind = argtype(chunk)
+            if kind ~= "string" and kind ~= "number" and kind ~= "function" then
+                local actual = argc("#", ...) == 0 and "no value" or kind
+                argerror("bad argument #1 to 'load' (function expected, got " .. actual .. ")", 2)
+            end
+        end
+        local load_input = chunk
+        if type(chunk) == "function" and (decoded_enabled or behavior_enabled) then
+            local parts, captured = {}, false
+            load_input = function()
+                local piece = chunk()
+                if type(piece) == "string" then parts[#parts + 1] = piece end
+                if piece == nil and not captured then
+                    captured = true
+                    capture_decoded_chunk("load(reader)", table.concat(parts), chunkname)
+                end
+                return piece
+            end
+        else
+            capture_decoded_chunk("load", chunk, chunkname)
+        end
+        if not approval_gate("code.compile", "load", {kind="compile", chunk=display_value(chunk), name=chunkname}, chunk, chunkname, mode) then return denied("load") end
+        local selected_env = env or behavior_env
+        if selected_env ~= nil then return real_load(load_input, chunkname, mode, selected_env) end
+        return real_load(load_input, chunkname, mode)
+    end
+    if real_loadstring then
+        loadstring = function(chunk, chunkname)
+            capture_decoded_chunk("loadstring", chunk, chunkname)
+            if not approval_gate("code.compile", "loadstring", {kind="compile", name=chunkname}, chunk, chunkname) then return denied("loadstring") end
+            local loaded, load_error = real_loadstring(chunk, chunkname)
+            if loaded and behavior_env and real_setfenv then real_setfenv(loaded, behavior_env) end
+            return loaded, load_error
+        end
+    end
+    loadfile = function(path, mode, env)
+        if not approval_gate("code.load", "loadfile", {kind="load", target=path}, path, mode) then return denied("loadfile") end
+        local file = real_io_open(path, "rb")
+        if file then local source = file:read("*a"); file:close(); capture_decoded_chunk("loadfile", source, path) end
+        local selected_env = env or behavior_env
+        if selected_env ~= nil then return real_loadfile(path, mode, selected_env) end
+        return real_loadfile(path, mode)
+    end
+    dofile = function(path)
+        if not approval_gate("code.execute", "dofile", {kind="execute", target=path}, path) then return denied("dofile") end
+        local file = real_io_open(path, "rb")
+        if file then local source = file:read("*a"); file:close(); capture_decoded_chunk("dofile", source, path) end
+        if behavior_env then
+            local loaded, load_error = real_loadfile(path, "t", behavior_env)
+            if not loaded then error(load_error, 2) end
+            return loaded()
+        end
+        return real_dofile(path)
+    end
+    require = function(name)
+        if not approval_gate("code.require", "require", {kind="require", module=name}, name) then return denied("require") end
+        return real_require(name)
+    end
+    if real_package_loadlib then
+        package.loadlib = function(path, init)
+            if not approval_gate("native.load", "package.loadlib", {kind="native_load", target=path, symbol=init}, path, init) then return denied("package.loadlib") end
+            return real_package_loadlib(path, init)
+        end
+    end
 end
 
 local function should_pause(line)
@@ -297,7 +513,7 @@ local function hook(event, line)
         item.paused = should_pause(line or info.currentline) or nil
     end
     emit(item)
-    if event_count >= max_events then
+    if max_events > 0 and event_count >= max_events then
         real_sethook()
         error("luaRE trace event limit reached", 0)
     end
@@ -305,7 +521,39 @@ local function hook(event, line)
     if event == "return" or event == "tail return" then call_depth = math.max(0, call_depth - 1) end
 end
 
-local chunk, load_error = loadfile(target)
+if behavior_enabled then
+    if not open_native_env then
+        emit({event="error",message="Rebuild the bundled Lua 5.3 interpreter for native environment logging."})
+        os.exit(1)
+    end
+    behavior_env, bindings, deleted, activate_observer = open_native_env(behavior_log, logger_profile == "behavior")
+end
+local chunk, load_error
+if snapshot_path then
+    -- Read the controller's private copy. Keep the original chunk name and
+    -- arg[0] for line mappings. Never fall back to a changed target on disk.
+    local input, err = real_io_open(snapshot_path, "rb")
+    if not input then
+        load_error = err or "snapshot unavailable"
+    else
+        local text = input:read("*a")
+        input:close()
+        if not text then
+            load_error = "snapshot read failed"
+        else
+            if text:sub(1,1) == "#" then text = text:gsub("^#[^\n]*", "", 1) end
+            if _VERSION == "Lua 5.1" and real_loadstring then
+                chunk, load_error = real_loadstring(text, target_source)
+                if chunk and behavior_env and real_setfenv then real_setfenv(chunk, behavior_env) end
+            elseif behavior_env then
+                chunk, load_error = real_load(text, target_source, "t", behavior_env)
+            else
+                chunk, load_error = real_load(text, target_source, "t")
+            end
+        end
+    end
+elseif behavior_env then chunk, load_error = real_loadfile(target, "t", behavior_env)
+else chunk, load_error = real_loadfile(target) end
 if not chunk then
     emit({ event="error", message=load_error, depth=0 })
     os.exit(1)
@@ -315,19 +563,117 @@ local original_arg = arg
 local script_arg = { [0]=target }
 for index = target_arg_start, #original_arg do script_arg[index - target_arg_start + 1] = original_arg[index] end
 _G.arg = script_arg
-real_sethook(hook, "crl")
+if not logger_mode then real_sethook(hook, "crl") end
 if live_mode then
-    -- Keep the controller hook private from ordinary Lua-level anti-debug checks.
-    public_debug.gethook = function() return nil end
-    public_debug.sethook = function() return nil end
+    if not logger_mode then
+        public_debug.gethook = function() return nil end
+        public_debug.sethook = function() return nil end
+    end
     io.read = target_io_read
 end
+if guard_mode then install_guard() end
+if behavior_env and logger_profile == "native" then
+    -- A normal table keeps standard raw operations and iteration consistent.
+    assert(bindings, "Rebuild the bundled Lua 5.3 runtime")
+    for k,v in next,_G do rawset(behavior_env,k,v) end
+    for k,v in next,bindings do rawset(behavior_env,k,v) end
+    assert(activate_observer, "Rebuild the bundled Lua 5.3 runtime")(behavior_env)
+elseif behavior_env then
+    -- Populate the script namespace only after the guarded functions are installed.
+    assert(bindings, "Rebuild the bundled Lua 5.3 runtime")
+    for key,value in next,_G do
+        if bindings[key] == nil then bindings[key] = value end
+    end
+    local function global_next(t,key)
+        if not rawequal(t,behavior_env) then return next(t,key) end
+        repeat
+            local k,v = next(bindings,key)
+            if k == nil then return nil end
+            if v ~= deleted then return k,v end
+            key = k
+        until false
+    end
+    bindings.next = global_next
+    bindings.pairs = function(t)
+        if rawequal(t,behavior_env) then return global_next,t,nil end
+        return pairs(t)
+    end
+    bindings.rawget = function(t,key)
+        if not rawequal(t,behavior_env) then return rawget(t,key) end
+        local v = rawget(bindings,key)
+        if v == deleted then return nil end
+        return v
+    end
+    bindings.rawset = function(t,key,...)
+        if not rawequal(t,behavior_env) or select("#",...) == 0 then return rawset(t,key,...) end
+        behavior_env[key] = ...
+        return t
+    end
+end
 emit({ event="session_start", target=target, depth=0 })
-local ok, runtime_error = xpcall(chunk, real_traceback)
+local target_thread = coroutine.create(function() return xpcall(chunk, real_traceback) end)
 real_sethook()
+if not logger_mode then real_sethook(target_thread, hook, "crl") end
+local resume_values = {}
+local ok = true
+local runtime_error = nil
+while true do
+    local resumed = pack_results(coroutine.resume(target_thread, unpack_values(resume_values)))
+    resume_values = {}
+    if not resumed[1] then
+        ok = false
+        runtime_error = resumed[2]
+        break
+    end
+    if coroutine.status(target_thread) == "dead" then
+        ok = resumed[2]
+        if ok and behavior_enabled and resumed.n > 2 then
+            local values, opaque = {}, false
+            for i=3, math.min(resumed.n, 34) do
+                local value = resumed[i]
+                local kind = type(value)
+                local text = display_value(value)
+                if kind == "function" then
+                    text = "<function, not invoked>"
+                    opaque = true
+                elseif (kind == "string" and #value > 160) or
+                       (kind ~= "string" and kind ~= "number" and kind ~= "boolean" and kind ~= "nil") then
+                    opaque = true
+                end
+                values[#values+1] = text
+            end
+            if resumed.n > 34 then values[#values+1] = "..."; opaque = true end
+            behavior_log((opaque and "-- returned: " or "return ") .. table.concat(values, ", "), "result")
+        end
+        runtime_error = resumed[3]
+        break
+    end
+    if resumed[2] == "__LUARE_APPROVAL__" then
+        local request_id = tonumber(resumed[3])
+        while true do
+            local command = real_io_read("*l")
+            if not command or command == "quit" then
+                emit({ event="session_end", reason="quit", depth=call_depth })
+                os.exit(0)
+            end
+            local decision, decided_id = command:match("^(approve)%s+(%d+)$")
+            if not decision then decision, decided_id = command:match("^(deny)%s+(%d+)$") end
+            if decision and tonumber(decided_id) == request_id then
+                resume_values = {decision, request_id}
+                break
+            end
+            emit({ event="command_error", paused=true, request_id=request_id, message="target is waiting for approve " .. request_id .. " or deny " .. request_id, depth=call_depth })
+        end
+    else
+        ok = false
+        runtime_error = "unexpected target yield: " .. tostring(resumed[2])
+        break
+    end
+end
+real_sethook(target_thread)
 if ok then
     emit({ event="session_end", depth=0 })
-elseif runtime_error:find("__LUARE_QUIT__", 1, true) then
+elseif tostring(runtime_error):find("__LUARE_QUIT__", 1, true) then
     emit({ event="session_end", reason="quit", depth=call_depth })
     ok = true
 else

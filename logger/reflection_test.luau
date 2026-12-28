@@ -1,0 +1,17 @@
+local r=game:GetService("ReflectionService")
+local a=r:GetClass("Part")
+assert(a.Name=="Part" and a.Superclass=="FormFactorPart" and a.Serialized)
+assert(typeof(a.Permits.New)=="SecurityCapabilities" and a.Permits.New:Contains(Enum.SecurityCapability.Basic))
+assert(r:GetClass("part")==nil and r:GetMethodsOfClass("MissingClass")==nil)
+assert(table.isfrozen(a) and table.isfrozen(a.Permits))
+assert(not pcall(function()a.Name="Other"end))
+local d=r:GetPropertiesOfClass("Part",{ExcludeInherited=true})
+assert(#d==2 and d[1].Name=="Shape" and d[1].Type.EnumType=="PartType")
+local m=r:GetMethodsOfClass("Part")
+assert(#m>30 and m[1].Owner=="BasePart" and table.isfrozen(m[1].Parameters))
+local found=false
+for _,v in r:GetClasses() do if v.Name=="Part" then found=true end end
+assert(found)
+assert(not r:GetClass("Part",{Security=SecurityCapabilities.new()}))
+assert(r:GetClass("Part",{Security=SecurityCapabilities.new(Enum.SecurityCapability.Basic)}))
+print("QA","reflection ok")

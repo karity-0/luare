@@ -1,0 +1,15 @@
+local f=Instance.new("Folder")
+local function hidden(object,key)
+    assert(not pcall(function()return object[key]end))
+    assert(not pcall(function()object[key]=false end))
+    assert(not pcall(object.GetPropertyChangedSignal,object,key))
+    assert(not pcall(object.IsPropertyModified,object,key))
+end
+hidden(f,"PredictionMode")
+hidden(workspace,"SignalBehavior")
+hidden(game:GetService("MaterialService"),"AsphaltName")
+local child=Instance.new("Folder",f)
+child.Name="PredictionMode"
+assert(f.PredictionMode==child)
+assert(f.Name=="Folder" and workspace.Name=="Workspace")
+print("QA","visibility ok")

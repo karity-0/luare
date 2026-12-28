@@ -1,0 +1,247 @@
+"""Optional karity-logger adapter. Never run a guest from a report or HTTP request."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+
+
+LOGGER_ROOT = Path(__file__).resolve().parent / "logger"
+
+
+def executable() -> Path:
+    override = os.environ.get("LUARE_LOGGER")
+    if override:
+        return Path(override).expanduser().resolve()
+    name = "karity-logger.exe" if os.name == "nt" else "karity-logger"
+    return LOGGER_ROOT / ".build" / "native" / name
+
+
+MAX_SOURCE=10*1024*1024
+MAX_REPORT=16*1024*1024
+
+
+def logger_environment(directory):
+    """Keep host tokens and runtime hooks out of the native process."""
+    env={key:os.environ[key] for key in ("SystemRoot","WINDIR")
+         if os.name=="nt" and key in os.environ}
+    env.update({name:os.fspath(directory) for name in ("TMP","TEMP","TMPDIR")})
+    return env
+
+
+class TraceControl(threading.Event):
+    """Cancellation and a bounded preview for one approved desktop trace."""
+    def __init__(self):
+        super().__init__()
+        self._lock=threading.Lock()
+        self._latest=None
+        self._tail=[]
+        self._seen=0
+        self._started=None
+
+    def sample(self,reader,now):
+        if self._started is None:
+            self._started=now
+        # Independent handle: never seek the child's stdout file pointer.
+        # Read only a bounded recent window. Final parsing uses the full file.
+        size=os.fstat(reader.fileno()).st_size
+        if size>self._seen:
+            first=max(self._seen,size-256*1024)
+            reader.seek(first)
+            raw=reader.read(size-first)
+            end=raw.rfind(b"\n")+1
+            if end:
+                lines=raw[:end].split(b"\n")
+                if first>self._seen:
+                    # This window can begin inside a JSON object.
+                    lines=lines[1:]
+                    self._tail.clear()
+                self._seen=first+end
+                # Only eight visible records survive each preview. Read newest first.
+                latest=[]
+                for line in reversed(lines):
+                    if not line.strip():
+                        continue
+                    try:
+                        record=json.loads(line)
+                    except (ValueError,RecursionError):
+                        continue
+                    if not isinstance(record,dict):
+                        continue
+                    kind=record.get("event")
+                    code=record.get("code")
+                    if not isinstance(code,str) or kind in ("start","calculation","condition","condition_limit","step","line_summary","branch_summary","call_summary"):
+                        continue
+                    number=record.get("line")
+                    latest.append({"line":number if type(number) is int else -1,
+                                       "code":code[:320]+("…" if len(code)>320 else "")})
+                    if len(latest)==8:
+                        break
+                self._tail=(self._tail+latest[::-1])[-8:]
+        with self._lock:
+            self._latest={"elapsed_ms":int((now-self._started)*1000),
+                          "bytes":size,"rows":list(self._tail)}
+
+    def progress(self):
+        with self._lock:
+            return None if self.is_set() else self._latest
+
+
+def _open_reader(path,flags):
+    # Windows requires delete sharing to reopen a delete-on-close file.
+    return os.open(path,flags|getattr(os,"O_TEMPORARY",0))
+
+
+def parse_records(raw: bytes) -> tuple[list, bool]:
+    """Decode UTF-8 JSONL without guessing a different encoding for each row."""
+    rows=[]
+    decode=json.JSONDecoder().raw_decode
+    for data in raw.splitlines():
+        data=data.strip(b" \t")
+        if not data:
+            continue
+        if len(rows)>=20000:
+            return rows,True
+        text=data.decode("utf-8")
+        row,end=decode(text)
+        if end!=len(text) or not isinstance(row,dict) or not isinstance(row.get("event"),str):
+            raise ValueError("Invalid logger event")
+        rows.append(row)
+    return rows,False
+
+
+def capture(args, directory, cancel=None, *, timeout=12, max_bytes=MAX_REPORT, stdin=subprocess.DEVNULL):
+    """Retain only complete JSONL records when the trace child is stopped."""
+    if cancel is not None and cancel.is_set():
+        raise RuntimeError("Execution cancelled.")
+    reason=None
+    with (tempfile.NamedTemporaryFile(prefix="luare-output-") as out,
+          open(out.name,"rb",buffering=0,opener=_open_reader) as reader,
+          tempfile.TemporaryFile() as err):
+        with subprocess.Popen(args, cwd=directory, stdin=stdin, stdout=out, stderr=err,
+                              env=logger_environment(directory), close_fds=True,
+                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0)) as child:
+            deadline=time.monotonic()+timeout
+            next_sample=0
+            preview=isinstance(cancel,TraceControl)
+            while child.poll() is None:
+                if cancel is not None and cancel.is_set():
+                    reason="user stop"
+                elif time.monotonic()>=deadline:
+                    reason="time limit"
+                elif os.fstat(out.fileno()).st_size>max_bytes or os.fstat(err.fileno()).st_size>1024*1024:
+                    reason="output limit"
+                if reason:
+                    child.kill()
+                    child.wait()
+                    break
+                try:
+                    if preview and time.monotonic()>=next_sample:
+                        now=time.monotonic()
+                        next_sample=now+0.2
+                        try:
+                            cancel.sample(reader,now)
+                        except OSError:
+                            preview=False
+                    child.wait(timeout=0.04)
+                except subprocess.TimeoutExpired:
+                    pass
+        if os.fstat(err.fileno()).st_size>1024*1024:
+            reason="output limit"
+        out.seek(0)
+        raw=out.read(max_bytes+1)
+        if len(raw)>max_bytes:
+            reason="output limit"
+            raw=raw[:max_bytes]
+        err.seek(0)
+        error=err.read(1024).decode("utf-8","replace")
+    if reason or child.returncode:
+        raw=raw[:raw.rfind(b"\n")+1]
+    rows,overflow=parse_records(raw)
+    if overflow:
+        reason="event limit"
+    if not rows:
+        if "Invalid option: --job-limits" in error:
+            raise RuntimeError("Rebuild karity-logger with python logger/build.py for Windows job limits.")
+        raise ValueError(reason or error or "No events received")
+    if rows[-1]["event"] not in ("return","check","error","limit","suspended") or reason:
+        reason=reason or "logger interrupted"
+        rows=rows[:19999]
+        stop=dict(seq=len(rows)+1,event="limit",thread=0,line=-1,reason=reason,
+                  code="-- stopped: "+reason,host=True)
+        # A killed process cannot report a precise stop PC. Only expose
+        # complete step records that actually made it to the output file.
+        keys=("thread","proto","pc","line")
+        trail=[]
+        for row in reversed(rows):
+            if row["event"]=="step" and all(type(row.get(k)) is int for k in keys):
+                trail.append({k:row[k] for k in keys})
+                if len(trail)==16:
+                    break
+        if trail:
+            stop["recent_steps"]=trail[::-1]
+        rows.append(stop)
+        return {"exit":3,"events":rows}
+    return {"exit":child.returncode,"events":rows}
+
+
+def collect(source: bytes, action: str, *, summary: bool = False, cancel=None) -> dict:
+    if action not in ("check", "trace"):
+        raise ValueError("Unknown Luau action")
+    if len(source) > MAX_SOURCE:
+        raise ValueError("Luau input exceeds 10 MiB")
+    binary = executable()
+    if not binary.is_file():
+        raise FileNotFoundError("Run python logger/build.py or set LUARE_LOGGER to a trusted executable.")
+    if os.name=="nt" and binary.suffix.lower()!=".exe":
+        raise ValueError("LUARE_LOGGER must point to a trusted .exe file.")
+    with tempfile.TemporaryDirectory(prefix="luare-luau-") as directory:
+        target = Path(directory) / "input.luau"
+        target.write_bytes(source)
+        args = [str(binary), action, target.name, "--json"]
+        if os.name=="nt":
+            args.append("--job-limits")
+        if action == "trace":
+            args.append("--summary" if summary else "--flow")
+        result=capture(args,directory,cancel)
+    rows=result["events"]
+    # Only bind traces collected from this exact in-memory snapshot. Never
+    # attach the current document's identity when re-exporting imported data.
+    if action == "trace" and rows[0].get("event") == "start":
+        rows[0]["source_sha256"] = hashlib.sha256(source).hexdigest()
+    return result
+
+
+def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False, clean=False) -> dict:
+    """Only the WSL supervisor receives the snapshot. No native fallback."""
+    if runtime not in ('isolated-luau','isolated-53') or len(source)>MAX_SOURCE:
+        raise ValueError("Invalid isolated trace request")
+    root=LOGGER_ROOT
+    worker='logger53-linux' if runtime=='isolated-53' else 'logger-linux'
+    if not (root/'.build'/worker).is_file() or not (root/'isolated.py').is_file():
+        raise RuntimeError("Run python install.py --isolated first. No code was run.")
+    if os.name=='nt':
+        wsl=Path(os.environ['SystemRoot'])/'System32'/'wsl.exe'
+        args=[str(wsl),'--cd',str(root),'--exec','/usr/bin/python3','-I','isolated.py','--stdin']
+    else:
+        args=['/usr/bin/python3','-I',str(root/'isolated.py'),'--stdin']
+    if explore:
+        if runtime!='isolated-luau':raise ValueError("Exploration requires isolated Luau")
+        args.append('--explore')
+    elif clean and runtime=='isolated-luau':
+        args.append('--clean')
+    if runtime=='isolated-53':
+        args.append('--lua53')
+    with tempfile.TemporaryDirectory(prefix="luare-isolated-") as directory, tempfile.TemporaryFile() as pipe:
+        pipe.write(source)
+        pipe.seek(0)
+        result=capture(args,directory,cancel,timeout=62 if runtime=="isolated-luau" and not explore else 35,stdin=pipe)
+    rows=result['events']
+    if rows[0]['event']=='start':
+        if rows[0].get('isolation')!='linux-seccomp-v1':
+            raise ValueError("Unexpected isolation worker")
+        rows[0]['source_sha256']=hashlib.sha256(source).hexdigest()
+    return result

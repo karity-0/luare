@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Build a Linux x86-64 isolated Luau runner from the pinned local sources."""
+import os, shutil, subprocess, tempfile, concurrent.futures
+from pathlib import Path
+
+import ctypes.util,re
+icu=ctypes.util.find_library("icuuc") or ""
+match=re.fullmatch(r"libicuuc[.]so[.]([0-9]+)",icu)
+if not match:raise SystemExit("Install the system ICU runtime before building.")
+root=Path(__file__).resolve().parent
+out=root/'.build'
+out.mkdir(exist_ok=True)
+src=out/'luau-0.747'
+if not (src/'VM/src/lvmexecute.cpp').is_file():
+    raise SystemExit("First run python logger/build.py --prepare-only from the luaRE directory.")
+libs=['Common','Ast','Bytecode','Compiler','VM']
+with tempfile.TemporaryDirectory(prefix='logger-build-') as td:
+    work=Path(td)
+    for lib in libs:
+        for sub in ('src','include'):
+            if (src/lib/sub).exists():
+                shutil.copytree(src/lib/sub,work/lib/sub)
+    import sys
+    subprocess.run([sys.executable, "-I", root/"stage_values.py", src/"VM/src", work/"VM/src"], check=True)
+    # Adapt only the floating conversions of the staged Luau string library.
+    string_lib = work / 'VM/src/lstrlib.cpp'
+    source = string_lib.read_text()
+    original = "snprintf(buff, sizeof(buff), form, (double)luaL_checknumber(L, arg));"
+    if source.count(original) != 1:
+        raise RuntimeError('Unexpected Luau float format dispatch')
+    shutil.copyfile(root/'float_format.h', string_lib.with_name('float_format.h'))
+    string_lib.write_text('#include "float_format.h"\n' + source.replace(original,
+        "loggerFormatFloat(buff, sizeof(buff), form, (double)luaL_checknumber(L, arg));"))
+    # Retain single-step dispatch and its skip rules. On ordinary effects-only
+    # steps the observer needs no Lua stack or debug frame.
+    coro=work/'VM/src/lcorolib.cpp'
+    data=coro.read_text()
+    resume="int status = lua_resume(co, L, narg);"
+    if data.count(resume)!=1:raise RuntimeError("unexpected Luau coroutine dispatch")
+    coro.write_text(data.replace(resume,"int argumentTypes[8] = {};\n    for (int i = 0; i < narg && i < 8; ++i) argumentTypes[i] = lua_type(co, i - narg);\n    "+resume+"\n    extern void loggerResume(lua_State*, lua_State*, int, bool, int, const int*);\n    loggerResume(L, co, status, Wrap, narg, argumentTypes);")+"\nlua_CFunction loggerWrappedEntry() { return auxwrapy; }\n")
+    vm=work/'VM/src/lvmexecute.cpp'
+    code=vm.read_text()
+    hook='VM_PROTECT(luau_callhook(L, L->global->cb.debugstep, NULL));'
+    if code.count(hook)!=1:raise RuntimeError("unexpected Luau step dispatch")
+    # Only the compact pass takes a direct dispatch path. Use the same
+    # skip rules and a shared counter for nested calls and coroutines.
+    def change(old,new):
+        global code
+        if code.count(old)!=1:raise RuntimeError("unexpected VM dispatch layout")
+        code=code.replace(old,new)
+    change("template<bool SingleStep>\nstatic void luau_execute(lua_State* L)",
+           "template<bool SingleStep, bool Compact=false>\nstatic void luau_execute(lua_State* L, size_t* ticks=nullptr, const size_t* boundary=nullptr)")
+    change("#define VM_NEXT() goto*(SingleStep ? &&dispatch : kDispatchTable[LUAU_INSN_OP(*pc)])",
+           "#define VM_NEXT() do { if(Compact){ unsigned op=LUAU_INSN_OP(*pc); if (!luau_skipstep(op)){ if(*ticks>=*boundary)goto dispatch; ++*ticks; } goto *kDispatchTable[op]; } goto*(SingleStep ? &&dispatch : kDispatchTable[LUAU_INSN_OP(*pc)]); } while(0)")
+    change("    if (L->singlestep)\n        luau_execute<true>(L);", """    extern size_t* loggerCompactMeter(lua_State*, const size_t**) noexcept;
+    const size_t* boundary=nullptr;
+    size_t* ticks=L->singlestep ? loggerCompactMeter(L,&boundary) : nullptr;
+    if (ticks)
+        luau_execute<true,true>(L,ticks,boundary);
+    else if (L->singlestep)
+        luau_execute<true>(L);""")
+    # Count only directly dispatched calls, once, including meter boundaries.
+    # Do not insert a branch on all non-call instructions.
+    for op in ('LOP_CALL','LOP_CALLFB'):
+        start='VM_CASE('+op+')\n            {\n'
+        change(start,start+"""                if (Compact)
+                {
+                    extern void loggerCompactCall(const lua_State*, Instruction) noexcept;
+                    loggerCompactCall(L, *pc);
+                }
+""")
+    vm.write_text(code.replace(hook, """extern bool loggerMeterStep(lua_State*, const Instruction*) noexcept;
+                if (!loggerMeterStep(L, pc))
+                {
+                    VM_PROTECT(luau_callhook(L, L->global->cb.debugstep, NULL));
+                }"""))
+    flags=['g++','-std=c++17','-O1','-DNDEBUG','-fstack-protector-strong','-fPIE','-IVM/src']+['-I'+x+'/include' for x in libs]
+    def compile_one(f):
+        obj=str(f)+'.o'
+        subprocess.run(flags+(['-O3'] if f.name=='lvmexecute.cpp' else [])+['-c',str(f),'-o',obj],cwd=work,check=True)
+        return obj
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        objects=list(pool.map(compile_one,[f.relative_to(work) for lib in libs for f in sorted((work/lib/'src').glob('*.cpp'))]))
+    for f in [root/'main.cpp',root/'isolation.h',*root.glob('*.inc')]:
+        shutil.copyfile(f,work/f.name)
+    subprocess.run(flags+['-O3','-DLOGGER_ISOLATED','-DICU_MAJOR='+match[1],'main.cpp',*objects,'-l:libzstd.so.1','-l:libgcrypt.so.20','-l:'+icu,'-pie','-Wl,-z,relro,-z,now','-o','isolated'],cwd=work,check=True)
+    shutil.copyfile(work/'isolated',out/'logger-linux.new')
+    os.chmod(out/'logger-linux.new',0o755)
+    os.replace(out/'logger-linux.new',out/'logger-linux')

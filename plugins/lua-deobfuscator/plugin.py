@@ -1,0 +1,206 @@
+"""luaRE adapter for the bundled, reduced deobfuscation engine."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+
+def locate_engine() -> Path:
+    engine = Path(__file__).resolve().with_name("engine")
+    if not (engine / "core.py").is_file() or not (engine / "passes").is_dir():
+        raise RuntimeError("bundled lua-deobfuscator engine is incomplete")
+    return engine
+
+
+def transform(source: str, options: dict) -> tuple[str, dict]:
+    engine = locate_engine()
+    if str(engine) not in sys.path:
+        sys.path.insert(0, str(engine))
+    from ts_utils import analysis_scope
+    with analysis_scope():
+        return analyze_source(source,options)
+
+
+def analyze_source(source: str, options: dict) -> tuple[str,dict]:
+    from static_structure import inspect_structure
+    from integer_guards import attach as attach_guards
+    from time import perf_counter
+
+    started = perf_counter()
+    details = {"engine":"bundled", "passes":[], "decompiled":False, "kind":"transformed",
+               "notes":[], "views":{}, "metrics":[]}
+
+    def finish(text):
+        from dispatch_graph import attach
+        attach(details)
+        details["elapsed_ms"] = round((perf_counter()-started)*1000)
+        return text, details
+
+    if options.get("structures", True):
+        info = inspect_structure(source)
+        if info:
+            details.update(info)
+            return finish(source)
+
+    from beautify import beautify
+    from core import Pipeline
+    from passes import (NumberFoldPass, RenameAliasPass, RenameVarsPass, UnflattenCFFPass,
+                        StringUnescapePass, StringCharPass, ConcatFoldPass)
+    from ts_utils import parse
+    from static_pool import recover
+
+    result = source
+    if options.get("constant_arrays", True):
+        result, pool = recover(source)
+        if pool:
+            values = pool.pop("values")
+            examples = pool.pop("examples")
+            details["pool"] = pool
+            details["passes"].append("constant-array")
+            details["views"]["Constants"] = "\n".join(f"[{i}]  {v}" for i,v in enumerate(values,1))
+            details["views"]["Lookups"] = "\n".join(examples)
+            details["kind"] = "pool candidate"
+            details["notes"].append(f'{len(values)} entries · {pool["lookups"]} lookups · {pool["unresolved"]} dynamic')
+            if pool["encoding"]=="base64":
+                details["notes"].append("Inferred array encoding. Verify the candidate before use.")
+
+    selected = []
+    if options.get("cff_unflatten"):
+        selected.append(UnflattenCFFPass())
+    if options.get("number_folding", True):
+        selected.append(NumberFoldPass())
+    if options.get("strings", True):
+        selected.extend([StringUnescapePass(), StringCharPass(), ConcatFoldPass()])
+    if options.get("rename"):
+        selected.extend([RenameAliasPass(), RenameVarsPass()])
+
+    parsed=parse(result)
+    if parsed.root.has_error:
+        # Parse recovery is useful for locating issues, never rewrite its guessed structure.
+        problems=[]
+        literals=[]
+        for n in parsed.walk():
+            if n.type=="ERROR" or n.is_missing:
+                row,col=n.start_point
+                problems.append(f"L{row+1}  byte {col+1}  {n.type}  {parsed.text(n)[:120]}")
+            elif n.type=="string" and not n.has_error and len(literals)<1000:
+                literals.append(f"L{n.start_point[0]+1}  {parsed.text(n)[:160]}")
+            if len(problems)>=100:
+                break
+        details["views"]["Parser issues"]="\n".join(problems)
+        if literals:
+            details["views"]["Literal excerpts"]="\n".join(literals)
+        details["notes"].append("Lua syntax unsupported. Original source retained.")
+        details["kind"]="unparsed"
+        if options.get("structures",True):
+            from static_fragments import fragments
+            parts=fragments(source)
+            if parts:
+                details["passes"].append("fragment-index")
+                details["kind"]="fragments only"
+                details["fragments"]={key:info["text"] for key,info in parts.items()}
+                if options.get("dispatch",True):
+                    attach_guards(details,details["fragments"])
+                details["spans"]={key:[info["start"],info["end"]] for key,info in parts.items()}
+                details["views"]["Fragments"]="\n".join(
+                    f'{key}   [{v["start"]}, {v["end"]})   {v["text"][:72].splitlines()[0]}'
+                    for key,v in parts.items())
+                details["notes"].append(f"{len(parts)} isolated excerpts · may be embedded text")
+        return finish(source)
+    if selected:
+        pipeline=Pipeline(selected, max_iters=10)
+        candidate=pipeline.run(result)
+        details["metrics"]=pipeline.metrics
+        if not parse(candidate).root.has_error:
+            result=candidate
+            details["passes"].extend(item.name for item in selected)
+        else:
+            details["notes"].append("Discarded invalid transformation.")
+    result = beautify(result)
+    if options.get("dispatch",True):
+        from static_dispatch import analyze
+        atlas=analyze(result)
+        if not atlas:
+            attach_guards(details,{"Result":result})
+        if atlas:
+            details["passes"].append("dispatch-index")
+            details["blocks"]=atlas["blocks"]
+            details["links"]=atlas["links"]
+            if atlas["join_calls"]:
+                sites={tuple(r["span"]) for r in atlas["field_calls"]+atlas["join_calls"]}
+                details["notes"].append(f'{len(sites)} distinct call sites')
+                details["join_calls"]=atlas["join_calls"]
+                details["notes"].append(f'{len(atlas["join_calls"])} incoming path variants')
+            if atlas["deep_skipped"]:
+                details["deep_skipped"]=atlas["deep_skipped"]
+                details["notes"].append(f'{atlas["deep_skipped"]} upstream searches limited')
+            if atlas["skipped"]:
+                details["join_skipped"]=atlas["skipped"]
+                details["notes"].append(f'{atlas["skipped"]} incoming edges skipped (loops or limits)')
+            if atlas["field_calls"]:
+                details["field_calls"]=atlas["field_calls"]
+                if not atlas["join_calls"]:
+                    details["notes"].append(f'{len(atlas["field_calls"])} field call sites')
+            if atlas["may_exit"]:
+                details["may_exit"]=atlas["may_exit"]
+            details["views"]["Dispatch index"]=atlas["index"]
+            details["notes"].append(f'{atlas["count"]} blocks · {atlas["unknown"]} unresolved exits')
+            details["unresolved"]=atlas["unknown"]
+            details["domains"]=atlas["domains"]
+            details["block_spans"]=atlas["block_spans"]
+            details["reasons"]=atlas["reasons"]
+            if atlas["closures"]:
+                details["closures"]=atlas["closures"]
+                details["possible"]=atlas["possible"]
+                details["views"]["Closure references"]="\n".join(
+                    f'{r["from"]}   L{r["line"]}   {r["callee"]}({r["value"]})   → {r["key"]}'
+                    for r in atlas["closures"])
+            if atlas["inputs"]:
+                details["inputs"]=atlas["inputs"]
+                details["reached"]=atlas["reached"]
+                details["views"]["Entry candidates"]="\n".join(
+                    f'L{r["line"]}   {r["callee"]} → {r["dispatcher"]}({r["value"]})   → {r["key"]}'
+                    for r in atlas["inputs"])+"\n\nKnown edges only · "+str(len(atlas["reached"]))+" blocks\n"+"  ".join(atlas["reached"])
+            if atlas["reasons"]:
+                details["views"]["Unresolved"]="\n".join(
+                    f"{key}   L{r['line']}   {r['reason']}   {r['expression']}"
+                    for key,r in atlas["reasons"].items())
+    if options.get("decompile"):
+        import vm_frontends
+        from vm_decompile import decompile
+        ir = vm_frontends.to_ir_any(source, result)
+        if ir is None:
+            details["notes"].append("No supported VM detected.")
+        elif "functions" not in ir:
+            details["views"]["Raw IR"]=json.dumps(ir, ensure_ascii=False, indent=2)
+        elif ir.get("observed_only"):
+            details["views"]["Modeled calls"]=decompile(ir)
+            details["notes"].append("Modeled calls are partial. Static source retained.")
+        else:
+            candidate=decompile(ir)
+            if candidate.strip():
+                details["views"]["Static source"]=result
+                details["kind"]="VM candidate"
+                result=candidate
+                details["decompiled"]=True
+    return finish(result)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 3:
+        raise SystemExit("usage: plugin.py REQUEST_JSON RESULT_JSON")
+    request_path, result_path = map(Path, argv[1:])
+    try:
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        source = Path(request["source_path"]).read_text(encoding="utf-8-sig")
+        result, details = transform(source, request.get("options", {}))
+        payload = {"result": result, "details": details}
+    except Exception as exc:
+        payload = {"error": f"{type(exc).__name__}: {exc}"}
+    result_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

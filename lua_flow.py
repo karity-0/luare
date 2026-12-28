@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import html
 import http.server
@@ -15,8 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+from workbench import enhance_workspace
+
 CONTROL_WORDS = {"if", "then", "elseif", "else", "end", "while", "do", "for", "repeat", "until", "function", "local"}
 CALL_EXCLUDE = {"if", "elseif", "while", "for", "function", "return", "type", "assert", "not", "and", "or"}
+MAX_EVENT_STATEMENTS = 64
 
 @dataclass
 class Statement:
@@ -31,6 +35,9 @@ class Statement:
 def stable_hex(text: str, prefix: str = "", n: int = 6) -> str:
     h = hashlib.blake2s(text.encode("utf-8"), digest_size=8).hexdigest().upper()
     return f"{prefix}0x{h[:n]}"
+
+
+LONG_OPEN = re.compile(r"\[(=*)\[")
 
 
 def strip_line_comment(s: str) -> tuple[str, str]:
@@ -63,7 +70,7 @@ def strip_line_comment(s: str) -> tuple[str, str]:
             i += 1
             continue
         if ch == "[":
-            m = re.match(r"\[(=*)\[", s[i:])
+            m = LONG_OPEN.match(s,i)
             if m:
                 long_eq = len(m.group(1))
                 i += len(m.group(0))
@@ -102,7 +109,7 @@ def split_semicolons(line: str) -> list[str]:
         if ch in "'\"":
             quote = ch; cur.append(ch); i += 1; continue
         if ch == "[":
-            m = re.match(r"\[(=*)\[", line[i:])
+            m = LONG_OPEN.match(line,i)
             if m:
                 long_eq = len(m.group(1)); cur.extend(m.group(0)); i += len(m.group(0)); continue
         if ch in depths:
@@ -160,7 +167,7 @@ def split_top_level_comma_spans(text: str) -> list[dict]:
             i += 1
             continue
         if ch == "[":
-            m = re.match(r"\[(=*)\[", text[i:])
+            m = LONG_OPEN.match(text,i)
             if m:
                 long_eq = len(m.group(1))
                 i += len(m.group(0))
@@ -219,7 +226,7 @@ def find_top_level_assignment(text: str) -> int | None:
             i += 1
             continue
         if ch == "[":
-            m = re.match(r"\[(=*)\[", text[i:])
+            m = LONG_OPEN.match(text,i)
             if m:
                 long_eq = len(m.group(1))
                 i += len(m.group(0))
@@ -313,7 +320,7 @@ def split_inline_controls(s: str) -> list[str]:
             i += 1; continue
         if ch in "'\"": quote = ch; i += 1; continue
         if ch == "[":
-            m = re.match(r"\[(=*)\[", s[i:])
+            m = LONG_OPEN.match(s,i)
             if m: long_eq = len(m.group(1)); i += len(m.group(0)); continue
         if ch in "({[": depth += 1
         elif ch in ")}]": depth = max(0, depth - 1)
@@ -339,44 +346,95 @@ def split_inline_controls(s: str) -> list[str]:
     return out
 
 
+def source_lines(src: str, *, with_balance=False):
+    """Remove long comments while preserving line numbers and quoted delimiters."""
+    long_open = re.compile(r"\[(=*)\[")
+    close = None
+    comment = False
+    for line in src.splitlines():
+        code, notes = [], []
+        delta = 0
+        pos = 0
+        while pos < len(line):
+            if close:
+                end = line.find(close, pos)
+                stop = end+len(close) if end>=0 else len(line)
+                (notes if comment else code).append(line[pos:stop])
+                pos = stop
+                if end>=0:
+                    if comment:
+                        code.append(" ")
+                    close, comment = None, False
+                continue
+            if line[pos] in "'\"\x60":
+                start = pos
+                pos += 1
+                while pos < len(line):
+                    if line[pos] == "\\":
+                        pos += 2
+                    elif line[pos] == line[start]:
+                        pos += 1
+                        break
+                    else:
+                        pos += 1
+                code.append(line[start:pos])
+                continue
+            comment = line.startswith("--",pos)
+            opening = long_open.match(line,pos+2 if comment else pos)
+            if opening:
+                close = "]"+opening[1]+"]"
+                (notes if comment else code).append(line[pos:opening.end()])
+                pos = opening.end()
+            elif comment:
+                notes.append(line[pos:])
+                comment = False
+                break
+            else:
+                if line[pos] in "({[":
+                    delta += 1
+                elif line[pos] in ")}]":
+                    delta -= 1
+                code.append(line[pos])
+                pos += 1
+        note = " ".join(notes)
+        if note and not note.startswith("--"):
+            note = "-- " + note
+        pair = ("".join(code), note)
+        yield (*pair,delta,bool(close and not comment)) if with_balance else pair
+
+
 def normalize_source(src: str) -> list[Statement]:
     out: list[Statement] = []
-    pending = ""
+    pending = []
     pending_line = 1
-    bracket_depth = 0
-    quote = None
-    long_eq = None
-
-    # Conservative multiline joining based on bracket balance and trailing operators.
-    for lineno, raw in enumerate(src.splitlines(), 1):
-        code, comment = strip_line_comment(raw)
-        stripped = code.strip()
-        if not stripped:
+    balance = 0
+    in_long = False
+    # Accumulate only the current line's unquoted brackets. Rescanning the
+    # entire pending expression is quadratic on multiline wrapper functions.
+    for lineno,(code,comment,delta,open_long) in enumerate(source_lines(src,with_balance=True),1):
+        stripped = code if in_long else code.lstrip()
+        if not open_long:
+            stripped = stripped.rstrip()
+        if not stripped and not in_long:
             if comment.strip():
-                out.append(Statement(comment.strip(), lineno, kind="comment"))
+                out.append(Statement(comment.strip(),lineno,kind="comment"))
             continue
-        text = (pending + " " + stripped).strip() if pending else stripped
-        # rough balance outside strings for multiline calls/tables
-        bal = 0; q = None; esc = False
-        for ch in text:
-            if q:
-                if esc: esc = False
-                elif ch == "\\": esc = True
-                elif ch == q: q = None
-            elif ch in "'\"": q = ch
-            elif ch in "({[": bal += 1
-            elif ch in ")}]": bal -= 1
-        trailing = bool(re.search(r"(?:[,+\-*/%^..]|\band\b|\bor\b|=)\s*$", text))
-        if bal > 0 or trailing:
-            if not pending: pending_line = lineno
-            pending = text
+        if pending:
+            pending.append("\n" if in_long else " ")
+        else:
+            pending_line=lineno
+        pending.append(stripped)
+        balance+=delta
+        in_long=open_long
+        if balance>0 or in_long or re.search(r"(?:[,+\-*/%^.]|\band\b|\bor\b|=)$", stripped):
             continue
-        for semi in split_semicolons(text):
+        for semi in split_semicolons("".join(pending)):
             for part in split_inline_controls(semi):
-                out.append(Statement(part, pending_line if pending else lineno))
-        pending = ""
+                out.append(Statement(part,pending_line))
+        pending.clear()
+        balance=0
     if pending:
-        out.append(Statement(pending, pending_line))
+        out.append(Statement("".join(pending),pending_line))
     return out
 
 
@@ -386,16 +444,16 @@ def classify(s: str) -> str:
     if re.match(r"^::[A-Za-z_]\w*::$", t): return "label"
     if re.match(r"^(local\s+)?function\b", t): return "function"
     if re.match(r"^(?:local\s+)?[A-Za-z_]\w*(?:(?:\.|:)[A-Za-z_]\w*)*\s*=\s*function\s*\(", t): return "function"
-    if re.match(r"^if\b.*\bthen\s*$", t): return "if"
-    if re.match(r"^elseif\b.*\bthen\s*$", t): return "elseif"
+    if re.match(r"^if\b.*\bthen\s*$", t, re.S): return "if"
+    if re.match(r"^elseif\b.*\bthen\s*$", t, re.S): return "elseif"
     if t == "else": return "else"
     if t == "end": return "end"
-    if re.match(r"^while\b.*\bdo\s*$", t): return "while"
-    if re.match(r"^for\b.*\bdo\s*$", t): return "for"
+    if re.match(r"^while\b.*\bdo\s*$", t, re.S): return "while"
+    if re.match(r"^for\b.*\bdo\s*$", t, re.S): return "for"
     if t == "repeat": return "repeat"
     if re.match(r"^until\b", t): return "until"
     if t == "do": return "do"
-    if re.match(r"^(break|return\b|goto\b)", t): return "terminal"
+    if re.match(r"^(?:break|return|goto)\b", t): return "terminal"
     return "stmt"
 
 
@@ -512,13 +570,21 @@ def extract_function_name(text: str) -> str | None:
     return m.group(1) if m else None
 
 
+STRING_TOKEN = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[(=*)\[.*?\]\1\]""", re.S)
+
+
+def mask_strings(text: str) -> str:
+    """Keep offsets stable so calls can still link to the original statement."""
+    return STRING_TOKEN.sub(lambda match: " " * len(match[0]), text)
+
+
 def extract_calls(text: str) -> list[str]:
     if classify(text) == "function":
         # Strip declaration head, but preserve possible weird body not expected after normalization.
         return []
     names = []
     # foo(...), obj.foo(...), obj:foo(...)
-    for m in re.finditer(r"(?<![\w])([A-Za-z_]\w*(?:(?:\.|:)[A-Za-z_]\w*)*)\s*\(", text):
+    for m in re.finditer(r"(?<![\w])([A-Za-z_]\w*(?:(?:\.|:)[A-Za-z_]\w*)*)\s*\(", mask_strings(text)):
         name = m.group(1)
         if name.split(".")[0].split(":")[0] not in CALL_EXCLUDE:
             names.append(name)
@@ -535,73 +601,34 @@ def extract_call_sites(text: str) -> list[dict]:
     if classify(text) == "function":
         return []
 
-    candidates = []
-    call_re = re.compile(r"(?<![\w])([A-Za-z_]\w*(?:(?:\.|:)[A-Za-z_]\w*)*)\s*\(")
-    for m in call_re.finditer(text):
-        name = m.group(1)
-        if name.split(".")[0].split(":")[0] in CALL_EXCLUDE:
-            continue
-        open_i = text.find("(", m.start(1) + len(name))
-        if open_i >= 0:
-            candidates.append({"name": name, "start": m.start(1), "open": open_i})
-
-    for site in candidates:
-        depth = 0
-        quote = None
-        esc = False
-        long_eq = None
-        close_i = None
-        i = site["open"]
-        while i < len(text):
-            ch = text[i]
-            if long_eq is not None:
-                close = "]" + "=" * long_eq + "]"
-                if text.startswith(close, i):
-                    i += len(close)
-                    long_eq = None
-                    continue
-                i += 1
-                continue
-            if quote:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == quote:
-                    quote = None
-                i += 1
-                continue
-            if ch in "'\"":
-                quote = ch
-                i += 1
-                continue
-            if ch == "[":
-                lm = re.match(r"\[(=*)\[", text[i:])
-                if lm:
-                    long_eq = len(lm.group(1))
-                    i += len(lm.group(0))
-                    continue
-            if ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0:
-                    close_i = i
-                    break
-            i += 1
-        site["end"] = close_i if close_i is not None else len(text) - 1
-
-    for site in candidates:
-        containers = [
-            other for other in candidates
-            if other is not site and other["start"] < site["start"] and other["end"] >= site["end"]
-        ]
-        site["parent"] = min(containers, key=lambda x: x["end"] - x["start"]) if containers else None
-
-    for site in candidates:
-        site["children"] = [x for x in candidates if x.get("parent") is site]
-        site["children"].sort(key=lambda x: x["start"])
-    return candidates
+    masked = mask_strings(text)
+    by_open = {}
+    for match in re.finditer(r"(?<![\w])([A-Za-z_]\w*(?:(?:\.|:)[A-Za-z_]\w*)*)\s*\(", masked):
+        name = match.group(1)
+        if name.split(".")[0].split(":")[0] not in CALL_EXCLUDE:
+            pos = match.end() - 1
+            by_open[pos] = dict(name=name, start=match.start(), open=pos,
+                                end=len(text)-1, children=[], parent=None)
+    if not by_open:
+        return []
+    # Grouping parentheses change depth but not the nearest enclosing call.
+    stack = []
+    parent = None
+    for token in re.finditer(r"[()]", masked):
+        if token[0] == "(":
+            site = by_open.get(token.start())
+            stack.append(site)
+            if site is not None:
+                site["parent"] = parent
+                if parent is not None:
+                    parent["children"].append(site)
+                parent = site
+        elif stack:
+            site = stack.pop()
+            if site is not None:
+                site["end"] = token.start()
+                parent = site["parent"]
+    return list(by_open.values())
 
 
 def match_blocks(stmts: list[Statement]) -> tuple[dict[int, dict], dict[int, int]]:
@@ -636,7 +663,7 @@ def match_blocks(stmts: list[Statement]) -> tuple[dict[int, dict], dict[int, int
     return block_meta, end_to_start
 
 
-def assign_runtime_statement_ids(stmts: list[Statement], block_meta: dict[int, dict]) -> None:
+def assign_runtime_statement_ids(stmts: list[Statement], block_meta: dict[int, dict], sites_by_index=None) -> None:
     """Assign IDs in deterministic runtime-first visitation order.
 
     Function declarations execute in their surrounding scope, but their bodies
@@ -656,19 +683,16 @@ def assign_runtime_statement_ids(stmts: list[Statement], block_meta: dict[int, d
     walked_functions: set[int] = set()
     active_functions: set[int] = set()
 
-    def call_names(st: Statement) -> list[str]:
-        sites = extract_call_sites(st.text)
-        names: list[str] = []
-
-        def postorder(site: dict) -> None:
-            for child in site["children"]:
-                postorder(child)
-            names.append(site["name"])
-
+    def call_names(index: int):
+        sites = sites_by_index[index] if sites_by_index is not None else extract_call_sites(stmts[index].text)
+        # Sites arrive in preorder. Flush completed subtrees before siblings.
+        pending = []
         for site in sites:
-            if site.get("parent") is None:
-                postorder(site)
-        return names
+            while pending and pending[-1] is not site["parent"]:
+                yield pending.pop()["name"]
+            pending.append(site)
+        while pending:
+            yield pending.pop()["name"]
 
     def walk_function(start: int) -> None:
         if start in walked_functions or start in active_functions or start not in visited:
@@ -686,7 +710,7 @@ def assign_runtime_statement_ids(stmts: list[Statement], block_meta: dict[int, d
             return
         visited.add(i)
         order.append(i)
-        for name in call_names(stmts[i]):
+        for name in call_names(i):
             callee = function_starts.get(name)
             if callee is not None:
                 walk_function(callee)
@@ -720,7 +744,8 @@ def annotate(stmts: list[Statement]) -> dict:
         st.kind = classify(st.text)
 
     block_meta, end_to_start = match_blocks(stmts)
-    assign_runtime_statement_ids(stmts, block_meta)
+    call_sites_by_stmt = {i: extract_call_sites(st.text) for i, st in enumerate(stmts)}
+    assign_runtime_statement_ids(stmts, block_meta, call_sites_by_stmt)
 
     # Function IDs use names so all references agree.
     funcs: dict[str, str] = {}
@@ -729,25 +754,21 @@ def annotate(stmts: list[Statement]) -> dict:
         if name:
             funcs[name] = stable_hex("function:" + name, "$", 6)
 
-    # Calls get known function id or stable external symbol id.
-    for st in stmts:
-        for name in extract_calls(st.text):
-            cid = funcs.get(name) or stable_hex("call:" + name, "$", 6)
-            st.calls.append((name, cid))
-
-    # Expression-level call sites preserve duplicates and nesting. Each site
-    # gets its own A anchor even when multiple sites share the same $ symbol.
-    call_sites_by_stmt: dict[int, list[dict]] = {}
+    # Reuse the same call tree for runtime order, symbols and eval anchors.
     for i, st in enumerate(stmts):
-        sites = extract_call_sites(st.text)
+        sites = call_sites_by_stmt[i]
+        symbols = {}
         for site in sites:
-            site["cid"] = funcs.get(site["name"]) or stable_hex("call:" + site["name"], "$", 6)
+            name = site["name"]
+            if name not in symbols:
+                symbols[name] = funcs.get(name) or stable_hex("call:" + name, "$", 6)
+                st.calls.append((name, symbols[name]))
+            site["cid"] = symbols[name]
             site["eid"] = stable_hex(
                 f"eval:{st.sid}:{site['start']}:{site['name']}",
                 "A",
                 6,
             )
-        call_sites_by_stmt[i] = sites
 
     # Helpers
     def next_exec(idx: int) -> int | None:
@@ -790,10 +811,28 @@ def annotate(stmts: list[Statement]) -> dict:
         if name:
             st.annotations.append(f"-- {funcs[name]} def {name}")
 
-    # Flow annotation for matched blocks.
-    for start, fr in block_meta.items():
+    # Compute continuations from the outside in. A nested block that
+    # closes an arm or loop must inherit its true successor, never fall
+    # through to the next arm or to a non-executable closing 'end'.
+    continuations = {}
+    after_block = {}
+
+    def finish_tail(start, boundary, dest, label):
+        tail=boundary-1
+        while tail>start and stmts[tail].kind=="comment":
+            tail-=1
+        if tail<=start or stmts[tail].kind=="terminal":
+            return
+        if tail in end_to_start:
+            continuations[tail]=dest
+        else:
+            stmts[tail].annotations.append(f"-- {label} -> {target(dest)}")
+
+    for start in sorted(block_meta):
+        fr=block_meta[start]
         kind = fr["kind"]; end = fr["end"]
-        after = next_exec(end)
+        after = continuations[end] if end in continuations else next_exec(end)
+        after_block[start]=after
         if kind == "if":
             arms = fr["arms"]
             # each if/elseif condition: true -> first body stmt, false -> next arm or after end
@@ -803,6 +842,9 @@ def annotate(stmts: list[Statement]) -> dict:
                     cond_id = stable_hex(f"cond:{arm.sid}", "C", 5)
                     arm.annotations.append(f"-- cond {cond_id}")
                     true_i = next_exec(arm_i)
+                    boundary=arms[pos+1] if pos+1<len(arms) else end
+                    if true_i==boundary:
+                        true_i=after
                     false_i = arms[pos+1] if pos+1 < len(arms) else after
                     true_sid = f"@{stmts[true_i].sid}" if true_i is not None else "<exit>"
                     false_sid = f"@{stmts[false_i].sid}" if false_i is not None else "<exit>"
@@ -820,20 +862,22 @@ def annotate(stmts: list[Statement]) -> dict:
                             arm.annotations.append(f"-- cond-step {eid} [{step}] {part} | {route}")
                 elif arm.kind == "else":
                     body_i = next_exec(arm_i)
-                    if body_i is not None:
-                        arm.annotations.append(f"-- branch -> @{stmts[body_i].sid}")
-            # arm tails -> after end (best-effort: statement before next arm/end)
-            boundaries = arms[1:] + [end]
-            for arm_i, boundary in zip(arms, boundaries):
-                tail = boundary - 1
-                while tail > arm_i and stmts[tail].kind == "comment": tail -= 1
-                if tail > arm_i and after is not None and stmts[tail].kind not in ("terminal",):
-                    stmts[tail].annotations.append(f"-- next -> @{stmts[after].sid}")
+                    if body_i==end:
+                        body_i=after
+                    arm.annotations.append(f"-- branch -> {target(body_i)}")
+            for arm_i,boundary in zip(arms,arms[1:]+[end]):
+                finish_tail(arm_i,boundary,after,"next")
+        elif kind=="do":
+            first=next_exec(start)
+            stmts[start].annotations.append(f"-- next -> {target(after if first==end else first)}")
+            finish_tail(start,end,after,"next")
         elif kind in ("while", "for"):
             hdr = stmts[start]
             cond_id = stable_hex(f"cond:{hdr.sid}", "C", 5)
             hdr.annotations.append(f"-- cond {cond_id}")
             body = next_exec(start)
+            if body==end:
+                body=start
             t = f"@{stmts[body].sid}" if body is not None else "<exit>"
             f = f"@{stmts[after].sid}" if after is not None else "<exit>"
             hdr.annotations.append(f"-- branch true -> {t} | false -> {f}")
@@ -848,11 +892,9 @@ def annotate(stmts: list[Statement]) -> dict:
                     eid = step_ids[step - 1]
                     route = resolve_expr_routes(short_circuit_route(ops, step, t, f), step_ids)
                     hdr.annotations.append(f"-- cond-step {eid} [{step}] {part} | {route}")
-            tail = end - 1
-            while tail > start and stmts[tail].kind == "comment": tail -= 1
-            if tail > start and stmts[tail].kind != "terminal":
-                stmts[tail].annotations.append(f"-- loop -> @{hdr.sid}")
+            finish_tail(start,end,start,"loop")
         elif kind == "repeat":
+            stmts[start].annotations.append(f"-- next -> {target(next_exec(start))}")
             until = stmts[end]
             cond_id = stable_hex(f"cond:{until.sid}", "C", 5)
             until.annotations.append(f"-- cond {cond_id}")
@@ -890,7 +932,7 @@ def annotate(stmts: list[Statement]) -> dict:
                 ((start, fr) for start, fr in enclosing_blocks(i) if fr["kind"] in ("while", "for", "repeat")),
                 None,
             )
-            after = next_exec(loop[1]["end"]) if loop else None
+            after = after_block[loop[0]] if loop else None
             st.annotations.append(f"-- break -> {target(after)}")
         elif text.startswith("return"):
             st.annotations.append("-- return -> <caller>")
@@ -942,8 +984,14 @@ def annotate(stmts: list[Statement]) -> dict:
                 return edge[len(prefix):]
         return target(next_exec(idx))
 
+    callee_statements = {
+        name: st
+        for st in stmts
+        if (name := extract_function_name(st.text)) is not None
+    }
+
     def callee_target(name: str) -> str:
-        callee_stmt = next((x for x in stmts if extract_function_name(x.text) == name), None)
+        callee_stmt = callee_statements.get(name)
         return f"@{callee_stmt.sid}" if callee_stmt is not None else "<external>"
 
     # Nested calls are dependencies, but sibling argument evaluation order is
@@ -1028,8 +1076,62 @@ LUA_HIGHLIGHT_RE = re.compile(
 )
 
 
-def highlight_lua(text: str) -> str:
-    """Apply conservative, display-only Lua syntax highlighting."""
+def _safe_arithmetic(expression: str):
+    try:
+        tree = ast.parse(expression.strip().replace("^", "**"), mode="eval")
+    except SyntaxError:
+        return None
+    operators = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b, ast.Mod: lambda a, b: a % b, ast.Pow: lambda a, b: a ** b}
+    def evaluate(node):
+        if isinstance(node, ast.Expression): return evaluate(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)): return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            value = evaluate(node.operand); return value if isinstance(node.op, ast.UAdd) else -value
+        if isinstance(node, ast.BinOp) and type(node.op) in operators:
+            return operators[type(node.op)](evaluate(node.left), evaluate(node.right))
+        raise ValueError
+    try:
+        value = evaluate(tree)
+        return value if isinstance(value, (int, float)) and abs(value) < 1e100 else None
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return None
+
+
+def fold_previews(text: str) -> list[tuple[int, int, str]]:
+    previews = []
+    char_call = r"(?:string\s*\.\s*)?char\s*\(\s*(?:\d+\s*,\s*)*\d+\s*\)"
+    for match in re.finditer(rf"{char_call}(?:\s*\.\.\s*{char_call})+", text):
+        values = [int(item) for item in re.findall(r"\d+", match.group(0))]
+        if values and all(0 <= value <= 255 for value in values):
+            previews.append((match.start(), match.end(), bytes(values).decode("latin1")))
+    char_re = re.compile(r"(?:string\s*\.\s*)?char\s*\(\s*((?:\d+\s*,\s*)*\d+)\s*\)")
+    for match in char_re.finditer(text):
+        values = [int(item) for item in re.findall(r"\d+", match.group(1))]
+        if values and all(0 <= value <= 255 for value in values):
+            previews.append((match.start(), match.end(), bytes(values).decode("latin1")))
+    for match in STRING_TOKEN.finditer(text):
+        if match[0].startswith("["):
+            continue  # Long strings do not process escapes.
+        raw = match.group(0)[1:-1]
+        if "\\" not in raw:
+            continue
+        decoded = re.sub(r"\\(\d{1,3}|[abfnrtv\\'\"])", lambda m: chr(int(m.group(1))) if m.group(1).isdigit() and int(m.group(1)) <= 255 else {"a":"\a","b":"\b","f":"\f","n":"\n","r":"\r","t":"\t","v":"\v","\\":"\\","'":"'",'"':'"'}.get(m.group(1), m.group(0)), raw)
+        if decoded != raw:
+            previews.append((match.start(), match.end(), decoded))
+    arithmetic_re = re.compile(r"(?<![\w.])\(?\s*-?\d+(?:\.\d+)?(?:\s*[+\-*/%^]\s*-?\d+(?:\.\d+)?)+\s*\)?")
+    for match in arithmetic_re.finditer(text):
+        value = _safe_arithmetic(match.group(0))
+        if value is not None:
+            previews.append((match.start(), match.end(), str(value)))
+    selected = []
+    for item in sorted(previews, key=lambda x: (x[0], -(x[1] - x[0]))):
+        if not selected or item[0] >= selected[-1][1]: selected.append(item)
+    return selected
+
+
+def _highlight_tokens(text: str, tokens: bool = True) -> str:
+    if not tokens:
+        return html.escape(text)
     chunks = []
     cursor = 0
     for match in LUA_HIGHLIGHT_RE.finditer(text):
@@ -1038,6 +1140,20 @@ def highlight_lua(text: str) -> str:
         chunks.append(f'<span class="tok-{token_type}">{html.escape(match.group(0))}</span>')
         cursor = match.end()
     chunks.append(html.escape(text[cursor:]))
+    return "".join(chunks)
+
+
+def highlight_lua(text: str, tokens: bool = True) -> str:
+    """Highlight Lua and wrap statically foldable expressions with previews."""
+    previews = fold_previews(text)
+    if not previews:
+        return _highlight_tokens(text, tokens)
+    chunks, cursor = [], 0
+    for start, end, preview in previews:
+        chunks.append(_highlight_tokens(text[cursor:start], tokens))
+        chunks.append(f'<span class="fold-preview" title="folded: {html.escape(preview, quote=True)}">{_highlight_tokens(text[start:end], tokens)}</span>')
+        cursor = end
+    chunks.append(_highlight_tokens(text[cursor:], tokens))
     return "".join(chunks)
 
 
@@ -1062,19 +1178,17 @@ def build_statement_cfg(stmts: list[Statement]) -> dict:
     edges = []
     seen: set[tuple[str, str, str]] = set()
     block_meta, _ = match_blocks(stmts)
-    function_ranges = []
-    for start, frame in block_meta.items():
-        if frame["kind"] == "function":
-            name = extract_function_name(stmts[start].text) or f"<function@{stmts[start].src_line}>"
-            function_ranges.append((start, frame["end"], name))
-
-    def scope_for(index: int) -> str:
-        # A declaration executes in its parent scope; only its deferred body
-        # belongs to the declared function's graph.
-        containing = [item for item in function_ranges if item[0] < index <= item[1]]
-        return max(containing, key=lambda item: item[0])[2] if containing else "<main>"
-
+    # Visit scopes in source order. A declaration belongs to its enclosing
+    # scope and its closing statement belongs to the deferred body.
+    scopes = []
     for index, st in enumerate(stmts):
+        while scopes and scopes[-1][0]<index:
+            scopes.pop()
+        scope = scopes[-1][1] if scopes else "<main>"
+        frame = block_meta.get(index)
+        if frame and frame["kind"]=="function":
+            name = extract_function_name(st.text) or f"<function@{st.src_line}>"
+            scopes.append((frame["end"],name))
         if st.kind == "comment":
             continue
         nodes.append({
@@ -1082,7 +1196,7 @@ def build_statement_cfg(stmts: list[Statement]) -> dict:
             "text": st.text,
             "line": st.src_line,
             "kind": st.kind,
-            "scope": scope_for(index),
+            "scope": scope,
         })
 
         def add(dst: str, label: str) -> None:
@@ -1146,6 +1260,7 @@ def build_cfg(stmts: list[Statement]) -> dict:
         if first["id"] in assigned:
             continue
         members = [first]
+        member_ids = {first["id"]}
         assigned.add(first["id"])
         current = first
         while True:
@@ -1154,7 +1269,6 @@ def build_cfg(stmts: list[Statement]) -> dict:
                 break
             next_id = edges[0]["to"]
             next_node = node_by_id.get(next_id)
-            member_ids = {member["id"] for member in members}
             if (
                 next_node is None
                 or next_id in assigned
@@ -1164,6 +1278,7 @@ def build_cfg(stmts: list[Statement]) -> dict:
             ):
                 break
             members.append(next_node)
+            member_ids.add(next_id)
             assigned.add(next_id)
             current = next_node
 
@@ -1185,7 +1300,7 @@ def build_cfg(stmts: list[Statement]) -> dict:
     for edge in statement_edges:
         source = statement_to_block.get(edge["from"])
         target = statement_to_block.get(edge["to"])
-        if source is None or target is None or source == target:
+        if source is None or target is None or (source == target and edge["from"]!=edge["to"]):
             continue
         key = (source, target, edge["label"])
         if key not in seen:
@@ -1193,6 +1308,35 @@ def build_cfg(stmts: list[Statement]) -> dict:
             block_edges.append({"from": source, "to": target, "label": edge["label"]})
 
     return {"nodes": blocks, "edges": block_edges, "statement_to_block": statement_to_block}
+
+
+def display_cfg(cfg: dict) -> dict:
+    """Hide isolated closers and route through no-op else markers in the viewer only."""
+    nodes = {n["id"]: n for n in cfg["nodes"]}
+    incoming, outgoing = set(), {}
+    for edge in cfg["edges"]:
+        incoming.add(edge["to"])
+        outgoing.setdefault(edge["from"], []).append(edge)
+    hidden = set()
+    redirects = {}
+    for key, node in nodes.items():
+        exits = outgoing.get(key, [])
+        if node["text"] == "end" and key not in incoming and not exits:
+            hidden.add(key)
+        if node["text"] == "else" and len(exits) == 1 and key in incoming:
+            dest = nodes.get(exits[0]["to"])
+            if (exits[0]["label"] == "branch" and dest and dest["scope"] == node["scope"]
+                    and dest["text"] != "else"):
+                redirects[key] = dest["id"]
+                hidden.add(key)
+    return {
+        "nodes": [node for key, node in nodes.items() if key not in hidden],
+        "edges": [dict(edge, to=redirects.get(edge["to"], edge["to"]))
+                  for edge in cfg["edges"] if edge["from"] not in hidden],
+        "statement_to_block": {sid: redirects.get(block, block)
+                               for sid, block in cfg["statement_to_block"].items()
+                               if block not in hidden or block in redirects},
+    }
 
 
 LUA_KEYWORDS = {
@@ -1219,7 +1363,6 @@ def build_xrefs(stmts: list[Statement]) -> dict:
         })
 
     identifier_re = re.compile(r"(?<![\w])([A-Za-z_]\w*(?:(?:\.|:)[A-Za-z_]\w*)*)")
-    string_re = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', re.X)
 
     for st in stmts:
         if st.kind == "comment":
@@ -1270,11 +1413,11 @@ def build_xrefs(stmts: list[Statement]) -> dict:
             symbol(name)["calls"].add(st.sid)
 
         excluded = LUA_KEYWORDS | definitions
-        for match in identifier_re.finditer(read_source):
+        for match in identifier_re.finditer(mask_strings(read_source)):
             name = match.group(1)
             if name.split(".")[0].split(":")[0] not in excluded and name not in excluded:
                 symbol(name)["reads"].add(st.sid)
-        for match in string_re.finditer(text):
+        for match in STRING_TOKEN.finditer(text):
             strings.setdefault(match.group(0), set()).add(st.sid)
 
     serialized = []
@@ -1325,8 +1468,12 @@ def render_html(
     live_debug: bool = False,
     project_data: dict | None = None,
     source_text: str | None = None,
+    app_mode: bool = False,
+    static_preview: bool = False,
 ) -> str:
     """Render source, runtime-order, and interactive CFG views."""
+    compact_render = len(stmts) > 10000 or (source_text is not None and len(source_text) > 1_000_000)
+    highlights = {}
     definitions = {}
     for st in stmts:
         name = extract_function_name(st.text)
@@ -1365,12 +1512,16 @@ def render_html(
                 f'<code>{anchorize_comment(annotation)}</code></div>'
             )
 
-        rows.append(annotation_row(f"-- @{st.sid} [src:{st.src_line}]"))
+        if not compact_render:
+            rows.append(annotation_row(f"-- @{st.sid} [src:{st.src_line}]"))
+        if st.sid not in highlights:
+            highlights[st.sid] = highlight_lua(st.text, tokens=not compact_render)
         rows.append(
             f'<div class="line code" id="{statement_prefix}{st.sid}" data-source-line="{st.src_line}"{symbol_attr}>'
-            f'<span class="src">{st.src_line}</span><code>{highlight_lua(st.text)}</code></div>'
+            f'<span class="src">{st.src_line}</span><code>{highlights[st.sid]}</code></div>'
         )
-        rows.extend(annotation_row(annotation) for annotation in st.annotations)
+        if not compact_render:
+            rows.extend(annotation_row(annotation) for annotation in st.annotations)
         return "".join(rows)
 
     source_rows = []
@@ -1378,7 +1529,7 @@ def render_html(
         if st.kind == "comment":
             source_rows.append(
                 f'<div class="line comment"><span class="src">{st.src_line}</span>'
-                f'<code>{anchorize_comment(st.text)}</code></div>'
+                f'<code>{html.escape(st.text) if compact_render else anchorize_comment(st.text)}</code></div>'
             )
         else:
             source_rows.append(
@@ -1387,15 +1538,17 @@ def render_html(
             )
 
     runtime_rows = []
-    runtime_order = sorted(
-        (st for st in stmts if st.kind != "comment"),
-        key=lambda st: int(st.sid[2:], 16),
-    )
-    for st in runtime_order:
-        runtime_rows.append(
-            f'<section class="statement-unit flow-unit kind-{st.kind}" data-statement="{st.sid}">'
-            f'{render_statement(st, "flow-stmt-", "flow-nav-")}</section>'
+    shared_flow = compact_render or len(stmts)>600 or (source_text is not None and len(source_text)>160000)
+    if not shared_flow:
+        runtime_order = sorted(
+            (st for st in stmts if st.kind != "comment"),
+            key=lambda st: int(st.sid[2:], 16),
         )
+        for st in runtime_order:
+            runtime_rows.append(
+                f'<section class="statement-unit flow-unit kind-{st.kind}" data-statement="{st.sid}">'
+                f'{render_statement(st, "flow-stmt-", "flow-nav-")}</section>'
+            )
 
     def script_json(value) -> str:
         return (
@@ -1406,12 +1559,18 @@ def render_html(
         )
 
     symbol_map = script_json({key[1:]: sid for key, sid in definitions.items()})
-    cfg_json = script_json(build_cfg(stmts))
-    xref_json = script_json(build_xrefs(stmts))
+    # The desktop builds the project immediately before rendering. Reuse the
+    # same analysis and send source strings once for all graph and trace views.
+    analysis = (project_data or {}).get("analysis", {}) if app_mode else {}
+    raw_cfg = analysis.get("cfg") or build_cfg(stmts)
+    shown = display_cfg(raw_cfg)
+    def pack_cfg(cfg):
+        return {**cfg, "nodes": [{k:v for k,v in n.items() if k!="text"} for n in cfg["nodes"]]}
+    cfg_json = script_json(pack_cfg(shown))
+    xref_json = script_json(analysis.get("xrefs") or build_xrefs(stmts))
     trace_json = script_json(trace_data)
-    statement_text_json = script_json({st.sid: st.text for st in stmts if st.kind != "comment"})
     statement_info_json = script_json([
-        {"sid": st.sid, "line": st.src_line, "text": st.text, "html": highlight_lua(st.text)}
+        {"sid": st.sid, "line": st.src_line, "text": st.text}
         for st in stmts if st.kind != "comment"
     ])
     if source_text is None:
@@ -1424,7 +1583,8 @@ def render_html(
     source_name_json = script_json(title)
     source_digest_json = script_json(hashlib.sha256(source_text.encode("utf-8")).hexdigest())
     live_debug_json = "true" if live_debug else "false"
-    project_json = script_json(project_data)
+    app_mode_json = "true" if app_mode else "false"
+    project_json = script_json({**project_data, "analysis":{"cfg":pack_cfg(raw_cfg)}} if project_data else None)
     page = '''<!doctype html>
 <html><head><meta charset="utf-8"><title>__TITLE__</title>
 <style>
@@ -1432,7 +1592,7 @@ def render_html(
 * { box-sizing:border-box; scrollbar-color:#334357 #0b1016; scrollbar-width:thin; }
 ::selection { background:#31516f; color:#f3f7fc; }
 body { margin:0; background:var(--bg); color:var(--text); font:13.5px/1.55 "Cascadia Code","JetBrains Mono","SFMono-Regular",Consolas,monospace; letter-spacing:-.01em; }
-body.graph-mode,body.debug-mode,body.analysis-mode,body.patch-mode { overflow:hidden; }
+body.graph-mode,body.debug-mode,body.analysis-mode,body.patch-mode,body.logger-mode,body.plugins-mode { overflow:hidden; }
 #bar { position:sticky; top:0; z-index:20; min-height:var(--bar-h); display:flex; align-items:center; gap:20px; padding:9px 18px; background:#101720ed; border-bottom:1px solid #2b3949; box-shadow:0 8px 28px #05080d80; backdrop-filter:blur(16px); }
 #brand { display:inline-flex; align-items:center; height:34px; padding:0 11px; border:1px solid #345064; border-radius:8px; background:linear-gradient(145deg,#172633,#111b24); color:#9bd4e8; font-weight:800; letter-spacing:.04em; box-shadow:inset 0 1px #ffffff0a; }
 #tabs { display:flex; align-self:stretch; gap:3px; padding:3px; border:1px solid #253241; border-radius:9px; background:#0b1119; }
@@ -1479,6 +1639,7 @@ a.jump:hover { color:#f1ca84; text-shadow:0 0 12px #e7ae5266; }
 .tok-literal { color:#ef8f9c; }
 .tok-call { color:#79c7d9; }
 .tok-operator { color:#89a8c4; }
+.fold-preview { border-bottom:1px dotted #d4a85f; cursor:help; background:#a77b2815; }
 .flash { animation:flash .8s ease-out; }
 .statement-unit.runtime-current { border-color:#5699b8; border-left-color:#83c7df; box-shadow:0 0 0 1px #5699b844,0 0 24px #2c789044; }
 @keyframes flash { from { background:#34536a; box-shadow:inset 3px 0 #8fd0e8; } to { background:transparent; box-shadow:inset 3px 0 transparent; } }
@@ -1510,6 +1671,30 @@ a.jump:hover { color:#f1ca84; text-shadow:0 0 12px #e7ae5266; }
 #debug-view { height:calc(100vh - var(--bar-h)); background:#0a0f15; }
 #analysis-view { height:calc(100vh - var(--bar-h)); background:#0a0f15; }
 #patch-view { height:calc(100vh - var(--bar-h)); background:#0a0f15; }
+#logger-view { height:calc(100vh - var(--bar-h)); background:#0a0f15; }
+#plugins-view { height:calc(100vh - var(--bar-h)); background:#0a0f15; }
+#logger-shell { height:100%; display:grid; grid-template-rows:auto minmax(0,1fr); }
+#logger-tools { min-height:48px; display:flex; align-items:center; gap:9px; padding:8px 14px; border-bottom:1px solid #263444; background:#101720; }
+#logger-tools button { height:32px; padding:0 12px; border:1px solid #4a654e; border-radius:6px; background:#1a2b20; color:#b9ddc1; font:inherit; cursor:pointer; }
+#logger-status { color:#d0a96f; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; } #logger-sandbox { margin-left:auto; color:#65788d; font-size:11px; }
+#logger-content { min-height:0; display:grid; grid-template-columns:minmax(420px,58%) minmax(320px,42%); }
+#logger-reconstructed { width:100%; height:100%; resize:none; border:0; border-right:1px solid #263444; outline:0; padding:14px; background:#0b1118; color:#cbd8e4; font:13px/1.55 "Cascadia Code",Consolas,monospace; }
+#logger-side { min-height:0; overflow:auto; padding:10px; }
+.logger-event { padding:7px 9px; border-bottom:1px solid #1b2835; color:#8597aa; }
+.logger-event code { color:#b9c8d7; } .logger-approval { padding:12px; border:1px solid #7e6131; border-radius:8px; background:#19150e; color:#e7c98e; }
+.logger-actions { display:flex; gap:8px; margin-top:10px; } .logger-actions button { padding:6px 12px; }
+.logger-input { width:min(420px,100%); height:32px; margin-top:10px; border:1px solid #40566b; border-radius:6px; background:#0d151e; color:#d6e1ec; padding:0 9px; font:inherit; }
+#plugins-shell { height:100%; display:grid; grid-template-columns:310px minmax(0,1fr); }
+#plugin-list { padding:12px; border-right:1px solid #263444; background:#0d141c; overflow:auto; }
+.plugin-card { width:100%; margin-bottom:8px; padding:11px; text-align:left; border:1px solid #314154; border-radius:8px; background:#131d28; color:#d4deea; font:inherit; cursor:pointer; }
+.plugin-card.selected { border-color:#6994ab; background:#1b2a37; } .plugin-card small { display:block; margin-top:4px; color:#74869a; }
+#plugin-workspace { min-width:0; min-height:0; display:grid; grid-template-rows:auto auto minmax(0,1fr); }
+#plugin-heading { padding:14px 16px 8px; font-size:16px; color:#a8d4e3; }
+#plugin-controls { display:flex; flex-wrap:wrap; align-items:center; gap:12px; padding:8px 16px 14px; border-bottom:1px solid #263444; }
+.plugin-option { color:#aab9c9; } .plugin-option input { margin-right:6px; }
+#plugin-run,#plugin-use-patch,#plugin-copy { height:32px; padding:0 12px; border:1px solid #45647a; border-radius:6px; background:#192b38; color:#c7e2ec; font:inherit; cursor:pointer; }
+#plugin-status { margin-left:auto; color:#d0a96f; }
+#plugin-output { width:100%; height:100%; min-height:0; resize:none; border:0; outline:0; padding:14px; background:#0b1118; color:#cad7e4; font:13px/1.55 "Cascadia Code",Consolas,monospace; }
 #patch-shell { height:100%; display:grid; grid-template-rows:auto minmax(0,1fr); }
 #patch-tools { min-height:48px; display:flex; align-items:center; gap:7px; padding:8px 14px; border-bottom:1px solid #263444; background:#101720; }
 #patch-tools button { height:31px; padding:0 11px; border:1px solid #35485c; border-radius:6px; background:#192532; color:#d2deea; font:inherit; font-size:12px; font-weight:600; cursor:pointer; }
@@ -1605,6 +1790,13 @@ a.jump:hover { color:#f1ca84; text-shadow:0 0 12px #e7ae5266; }
 .event-meta { display:grid; grid-template-columns:110px minmax(0,1fr); gap:6px 12px; padding:9px; }
 .event-meta dt { color:#66798f; }
 .event-meta dd { margin:0; color:#c4d1de; overflow-wrap:anywhere; }
+.approval-panel { grid-column:1/-1; border:1px solid #7e6131; background:#19150e; }
+.approval-call { padding:11px; color:#f2cf8e; font-family:var(--mono); overflow-wrap:anywhere; }
+.approval-effects { padding:0 11px 11px; color:#aebccd; white-space:pre-wrap; }
+.approval-actions { display:flex; gap:8px; padding:0 11px 11px; }
+.approval-actions button { padding:6px 14px; }
+.approval-actions .deny { color:#ffabb3; border-color:#7b3e47; }
+.approval-actions .approve { color:#9fe0bd; border-color:#3d7657; }
 @media (max-width:800px) { #hint { display:none; } #bar { gap:10px; padding-left:10px; padding-right:10px; } .tab { padding:0 9px; } .code-view { padding-left:5px; padding-right:5px; } }
 @media (max-width:980px) { #debug-content { grid-template-columns:1fr; grid-template-rows:minmax(260px,48%) 150px minmax(220px,1fr); } #debug-source { grid-column:1; grid-row:1; border-right:0; } #trace-events { grid-column:1; grid-row:2; border-right:0; border-bottom:1px solid #263444; } #debug-inspector { grid-column:1; grid-row:3; } .inspect-grid { grid-template-columns:1fr; } }
 @media (max-width:760px) { #analysis-shell { grid-template-columns:240px minmax(0,1fr); } }
@@ -1618,6 +1810,8 @@ a.jump:hover { color:#f1ca84; text-shadow:0 0 12px #e7ae5266; }
 <button class="tab" data-view="analysis" aria-selected="false">Analysis</button>
 <button class="tab" data-view="patch" aria-selected="false">Patch</button>
 <button class="tab" data-view="debug" aria-selected="false">Debug Trace</button>
+<button class="tab" id="logger-tab" data-view="logger" aria-selected="false">Logger</button>
+<button class="tab" id="plugins-tab" data-view="plugins" aria-selected="false" hidden>Plugins</button>
 </nav><span id="hint">click anchors to jump · Backspace / Alt+Left to return</span></header>
 <main>
 <div id="source-view" class="view code-view active">__SOURCE_ROWS__</div>
@@ -1651,41 +1845,245 @@ a.jump:hover { color:#f1ca84; text-shadow:0 0 12px #e7ae5266; }
     <span id="trace-summary"></span></div>
   <div id="debug-content"><div id="debug-source"></div><div id="trace-events"></div><div id="debug-inspector"></div></div>
 </div></div>
+<div id="logger-view" class="view"><div id="logger-shell">
+  <div id="logger-tools"><select id="logger-runtime" aria-label="Logger runtime"><option value="isolated-luau">Isolated · Luau</option><option value="isolated-53">Isolated · Lua 5.3</option><option value="lua53">Trusted · Lua 5.3</option><option value="luau">Trusted · Luau</option></select><select id="logger-mode" aria-label="Lua 5.3 logging mode"><option value="native">Environment Logger</option><option value="behavior">Symbolic globals</option><option value="decoded">Loaded source (load)</option><optgroup label="VM diagnostics · slower"><option value="semantic">Semantic VM</option><option value="devirtualized">Devirtualized VM</option><option value="raw">Raw VM instructions</option></optgroup></select><button id="logger-run">Run Logger</button><button id="logger-stop" disabled>Stop</button><span id="logger-status">Idle</span><span id="logger-sandbox"></span></div>
+  <div id="logger-content"><textarea id="logger-reconstructed" readonly spellcheck="false" placeholder="Runtime-reconstructed pseudo source appears here."></textarea><div id="logger-side"></div></div>
+</div></div>
+<div id="plugins-view" class="view"><div id="plugins-shell">
+  <aside id="plugin-list"></aside>
+  <section id="plugin-workspace"><div id="plugin-heading">Plugins</div><div id="plugin-controls"><span>Select a plugin.</span></div><div id="plugin-views"></div><textarea id="plugin-output" readonly spellcheck="false" placeholder="Plugin output appears here."></textarea></section>
+</div></div>
 </main>
 <script>
 const symbolMap = __SYMBOL_MAP__;
 const graphData = __CFG_JSON__;
 const xrefData = __XREF_JSON__;
 const traceData = __TRACE_JSON__;
-const statementText = __STATEMENT_TEXT_JSON__;
-const originalStatementText = {...statementText};
 const statementInfo = __STATEMENT_INFO_JSON__;
+const originalStatementText = Object.fromEntries(statementInfo.map(item=>[item.sid,item.text]));
+const statementText = {...originalStatementText};
+for (const item of statementInfo) {
+  item.html=document.getElementById('stmt-'+item.sid)?.querySelector('code')?.innerHTML || '';
+}
+function hydrateGraph(data) {
+  for (const node of data.nodes) node.text=node.statements.map(sid=>originalStatementText[sid]).join('\\n');
+}
+hydrateGraph(graphData);
 const originalSource = __SOURCE_TEXT_JSON__;
 const sourceName = __SOURCE_NAME_JSON__;
 const sourceDigest = __SOURCE_DIGEST_JSON__;
 const liveDebug = __LIVE_DEBUG__;
+const appMode = __APP_MODE__;
 const embeddedProject = __PROJECT_JSON__;
+if (embeddedProject) {
+  embeddedProject.analysis.xrefs=xrefData;
+  hydrateGraph(embeddedProject.analysis.cfg);
+}
 const historyStack = [];
 let activeView = 'source';
 const scrollByView = {source:0, flow:0};
 
+// Large workspaces keep just one set of source nodes. Preserve their IDs,
+ // event listeners, patch preview and scroll history while changing order.
+let originalRows=null, orderedRows=null;
+function orderFlow(entering) {
+  const source=document.getElementById('source-view'), flow=document.getElementById('flow-view');
+  if(!originalRows){
+    originalRows=Array.from(source.childNodes);
+    orderedRows=originalRows.filter(r=>r.dataset?.statement).sort((a,b)=>
+      Number(a.dataset.statement)-Number(b.dataset.statement));
+  }
+  const fragment=document.createDocumentFragment();
+  for(const node of entering?orderedRows:originalRows) fragment.appendChild(node);
+  (entering?flow:source).replaceChildren(fragment);
+}
+const loggerRuntime=document.getElementById('logger-runtime');
+loggerRuntime.value=appMode?'isolated-luau':'luau';
+loggerRuntime.hidden=!appMode;
+loggerRuntime.onchange=()=>switchView('logger');
 function switchView(name) {
+  if (name==='logger' && loggerRuntime.value!=='lua53') name='luau';
+  if (name==='logger' || name==='luau') {
+    if (loggerRuntime.disabled && (name==='luau') !== (loggerRuntime.value!=='lua53')) return;
+    if(name==='logger')loggerRuntime.value='lua53';
+    else if(loggerRuntime.value==='lua53')loggerRuntime.value='isolated-luau';
+    loggerRuntime.dispatchEvent(new Event('runtimechange'));
+    const bar=document.getElementById(name==='luau'?'event-actions':'logger-tools');
+    if (loggerRuntime.parentNode!==bar) bar.prepend(loggerRuntime);
+  }
   if (name === activeView) return;
   if (activeView === 'source' || activeView === 'flow') scrollByView[activeView] = window.scrollY;
+  if (__SHARED_FLOW__ && (activeView==='flow' || name==='flow')) orderFlow(name==='flow');
   activeView = name;
-  document.querySelectorAll('.tab').forEach(button => button.setAttribute('aria-selected', String(button.dataset.view === name)));
+  document.body.dataset.view = name;
+  document.querySelectorAll('.tab').forEach(button => button.setAttribute('aria-selected', String(button.dataset.view === (name==='luau'?'logger':name))));
   document.querySelectorAll('.view').forEach(view => view.classList.toggle('active', view.id === name + '-view'));
   document.body.classList.toggle('graph-mode', name === 'graph');
   document.body.classList.toggle('debug-mode', name === 'debug');
   document.body.classList.toggle('analysis-mode', name === 'analysis');
   document.body.classList.toggle('patch-mode', name === 'patch');
-  if (name === 'graph') initGraph();
+  document.body.classList.toggle('logger-mode', name === 'logger' || name === 'luau');
+  document.body.classList.toggle('plugins-mode', name === 'plugins');
+  if (name === 'graph') { initGraph(); if (graph.traceDirty) { rebuildGraph(); graph.traceDirty=false; } }
   else if (name === 'debug') initTrace();
   else if (name === 'analysis') initAnalysis();
   else if (name === 'patch') initPatch();
+  else if (name === 'logger') initLogger();
+  else if (name === 'plugins') initPlugins();
   else requestAnimationFrame(() => window.scrollTo({top:scrollByView[name] || 0}));
 }
 document.querySelectorAll('.tab').forEach(button => button.addEventListener('click', () => switchView(button.dataset.view)));
+async function openTargetFile() {
+  if (!appMode || !window.pywebview?.api?.open_file) return;
+  await window.pywebview.api.open_file();
+}
+if (appMode) {
+  document.getElementById('logger-tab').hidden=false;
+  document.getElementById('plugins-tab').hidden=false;
+  document.getElementById('live-restart').textContent='Start / Restart F2';
+  document.addEventListener('keydown',event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase()==='o') { event.preventDefault(); openTargetFile(); }
+    else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase()==='s' && activeView!=='patch') { event.preventDefault(); window.pywebview?.api?.save_project(!!event.shiftKey); }
+  });
+}
+
+const loggerState={initialized:false,polling:false,autoPoll:false};
+async function loggerRequest(path,body={}) {
+  const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const text=await response.text(); let result={};
+  if (text) { try { result=JSON.parse(text); } catch(error) { throw new Error(`logger server returned invalid JSON (${response.status})`); } }
+  if (!response.ok) throw new Error(result.error || 'logger request failed');
+}
+function renderLogger(state) {
+  loggerState.run=state.run;
+  loggerState.autoPoll=!!state.running || state.devirtualization_status==='running';
+  document.getElementById('logger-status').textContent=state.error || state.devirtualization_error || (state.devirtualization_status ? `${state.status} / devirtualizer ${state.devirtualization_status}` : state.status) || 'idle';
+  const mode=document.getElementById('logger-mode');
+  if(state.mode) mode.value=state.mode;
+  loggerRuntime.disabled=mode.disabled=!!state.running || state.status==='approval' || state.status==='input';
+  const output=document.getElementById('logger-reconstructed');
+  output.value=state.reconstructed || '';
+  output.placeholder=state.current?.message || loggerHint(mode.value,state.status);
+  document.getElementById('logger-sandbox').textContent=state.runtime || '';
+  const side=document.getElementById('logger-side'); side.textContent='';
+  if (state.current?.event==='approval_required') {
+    const card=document.createElement('div'); card.className='logger-approval';
+    const title=document.createElement('div'); title.textContent='Approval required · '+(state.current.capability || 'protected operation');
+    const call=document.createElement('code'); call.textContent=state.current.pseudo_source || state.current.callee || '';
+    const actions=document.createElement('div'); actions.className='logger-actions';
+    for (const decision of ['deny','approve']) { const button=document.createElement('button'); button.textContent=decision==='approve'?'Allow once':'Deny'; button.addEventListener('click',()=>loggerDecision(decision,state.current.request_id,state.run)); actions.appendChild(button); }
+    card.append(title,call,actions); side.appendChild(card);
+  } else if (state.current?.event==='input_request') {
+    const card=document.createElement('div'); card.className='logger-approval';
+    const title=document.createElement('div'); title.textContent='Program input required · '+JSON.stringify(state.current.formats || []);
+    const field=document.createElement('input'); field.className='logger-input'; field.type='text'; field.placeholder='Input for sandboxed program';
+    const actions=document.createElement('div'); actions.className='logger-actions'; const send=document.createElement('button'); send.textContent='Send input';
+    const submit=()=>loggerInput(field.value,state.run,state.inputs?.length||0); send.addEventListener('click',submit); field.addEventListener('keydown',event=>{ if(event.key==='Enter'){ event.preventDefault(); submit(); }});
+    actions.appendChild(send); card.append(title,field,actions); side.appendChild(card); setTimeout(()=>field.focus(),0);
+  }
+  for (const [index,value] of (state.inputs || []).entries()) { const row=document.createElement('div'); row.className='logger-event'; row.textContent=`input #${index+1}: ${JSON.stringify(value)}`; side.appendChild(row); }
+  for (const event of (state.events || []).slice(-300).reverse()) {
+    const row=document.createElement('div'); row.className='logger-event'; const code=document.createElement('code');
+    code.textContent=event.symbolic_source || event.behavior_source || (event.event==='decoded_chunk' ? `stage ${event.stage_id} via ${event.callee} (${event.source_size || 0} bytes)` : '') || event.pseudo_source || event.message || event.event; row.append('#'+(event.seq || '?')+' '+(event.behavior_kind || event.event)+' ',code); side.appendChild(row);
+  }
+  document.getElementById('logger-run').disabled=!!state.running || state.status==='approval' || state.status==='input';
+  document.getElementById('logger-stop').disabled=!state.running && state.status!=='approval' && state.status!=='input';
+}
+async function pollLogger() {
+  if (!appMode) return;
+  if (loggerState.polling) { loggerState.refresh=true; return; }
+  loggerState.polling=true;
+  try { const response=await fetch('/api/logger/state',{cache:'no-store'}); renderLogger(await response.json()); }
+  catch (error) { document.getElementById('logger-status').textContent=error.message; }
+  finally { loggerState.polling=false;
+    clearTimeout(loggerState.timer);
+    if (loggerState.refresh) { loggerState.refresh=false; pollLogger(); }
+    else if (loggerState.initialized && loggerState.autoPoll) loggerState.timer=setTimeout(pollLogger,350); }
+}
+function loggerHint(mode,status){
+  const done=status==='complete';
+  if(mode==='native') return done?'No visible activity or return values.':'Records global writes, print, guarded calls and returns.';
+  if(mode==='behavior') return 'Missing globals become symbolic objects. This can change control flow.';
+  if(mode==='decoded') return done?'No loaded source captured. Try Environment Logger.':'Only source passed to load or loadstring appears here.';
+  return 'VM diagnostics record internal instructions. For environment activity select Environment Logger.';
+}
+function initLogger() { if (loggerState.initialized) return;
+  document.getElementById('logger-mode').onchange=e=>{
+    const output=document.getElementById('logger-reconstructed');
+    output.value=''; output.placeholder=loggerHint(e.target.value,'idle');
+    document.getElementById('logger-side').replaceChildren();
+    document.getElementById('logger-sandbox').textContent='';
+    document.getElementById('logger-status').textContent='Idle';
+  };
+ loggerState.initialized=true; document.getElementById('logger-run').addEventListener('click',runLogger); document.getElementById('logger-stop').addEventListener('click',stopLogger); pollLogger(); }
+async function runLogger() {
+  if (!confirm('Run the Lua 5.3 logger? This executes the opened snapshot without OS isolation. Only run trusted code.')) return;
+  loggerRuntime.disabled=document.getElementById('logger-mode').disabled=document.getElementById('logger-run').disabled=true;
+  loggerState.autoPoll=true;
+  try { await loggerRequest('/api/logger/start',{digest:sourceDigest,mode:document.getElementById('logger-mode').value}); pollLogger(); } catch(error) {
+    loggerState.autoPoll=false;
+    loggerRuntime.disabled=document.getElementById('logger-mode').disabled=document.getElementById('logger-run').disabled=false;
+    document.getElementById('logger-status').textContent=error.message;
+  } }
+async function stopLogger() { try { await loggerRequest('/api/logger/stop',{digest:sourceDigest,run:loggerState.run}); pollLogger(); } catch(error) { document.getElementById('logger-status').textContent=error.message; } }
+async function loggerDecision(decision,requestId,run) { try { await loggerRequest('/api/logger/decision',{decision,request_id:requestId,run,digest:sourceDigest}); pollLogger(); } catch(error) { document.getElementById('logger-status').textContent=error.message; } }
+async function loggerInput(value,run,index) { try { await loggerRequest('/api/logger/input',{value,run,index,digest:sourceDigest}); pollLogger(); } catch(error) { document.getElementById('logger-status').textContent=error.message; } }
+
+const pluginsState={initialized:false,plugins:[],selected:null,polling:false};
+function selectPlugin(plugin) {
+  if (pluginsState.selected?.id===plugin.id) return;
+  pluginsState.selected=plugin;
+  document.querySelectorAll('.plugin-card').forEach(card=>card.classList.toggle('selected',card.dataset.pluginId===plugin.id));
+  document.getElementById('plugin-heading').textContent=plugin.name+' '+(plugin.version || '');
+  const controls=document.getElementById('plugin-controls'); controls.textContent='';
+  for (const option of (plugin.options || [])) {
+    const label=document.createElement('label'); label.className='plugin-option'; const input=document.createElement('input'); input.type='checkbox'; input.dataset.optionId=option.id; input.checked=!!option.default; label.append(input,option.label); controls.appendChild(label);
+  }
+  const run=document.createElement('button'); run.id='plugin-run'; run.textContent='Analyze'; run.addEventListener('click',runPlugin);
+  const use=document.createElement('button'); use.id='plugin-use-patch'; use.disabled=true; use.textContent='Use as Patch'; use.addEventListener('click',usePluginResult);
+  const copy=document.createElement('button'); copy.id='plugin-copy'; copy.textContent='Copy'; copy.addEventListener('click',()=>navigator.clipboard?.writeText(document.getElementById('plugin-output').value));
+  const status=document.createElement('span'); status.id='plugin-status'; status.textContent='Ready'; controls.append(run,use,copy,status);
+  showPluginOutput(pluginsState.latest || {status:'idle'});
+}
+function renderPlugins(state) {
+  pluginsState.plugins=state.plugins || [];
+  const list=document.getElementById('plugin-list');
+  if (!list.children.length) {
+    for (const plugin of pluginsState.plugins) { const card=document.createElement('button'); card.className='plugin-card'; card.dataset.pluginId=plugin.id; card.append(document.createTextNode(plugin.name)); const detail=document.createElement('small'); detail.textContent=plugin.description || plugin.id; card.appendChild(detail); card.addEventListener('click',()=>selectPlugin(plugin)); list.appendChild(card); }
+    if (pluginsState.plugins.length) selectPlugin(pluginsState.plugins[0]); else list.textContent='No plugins found in plugins/.';
+  }
+  const job=state.job || {}; const status=document.getElementById('plugin-status');
+  if (status) status.textContent=job.error || job.status || 'idle';
+  const run=document.getElementById('plugin-run'); if (run) run.disabled=job.status==='running';
+  pluginsState.latest=job;
+  if (pluginsState.selected) showPluginOutput(job);
+  if (job.status==='running') setTimeout(pollPlugins,500);
+}
+async function pollPlugins() {
+  if (!appMode || pluginsState.polling) return; pluginsState.polling=true;
+  try { const response=await fetch('/api/plugins/state',{cache:'no-store'}); const state=await response.json(); if (!response.ok) throw new Error(state.error || 'plugin state failed'); renderPlugins(state); }
+  catch(error) { const status=document.getElementById('plugin-status'); if(status) status.textContent=error.message; }
+  finally { pluginsState.polling=false; }
+}
+function initPlugins() { if (pluginsState.initialized) { pollPlugins(); return; } pluginsState.initialized=true; pollPlugins(); }
+async function runPlugin() {
+  if (!pluginsState.selected) return; const options={}; document.querySelectorAll('#plugin-controls input[data-option-id]').forEach(input=>options[input.dataset.optionId]=input.checked);
+  const status=document.getElementById('plugin-status'); status.textContent='starting';
+  document.getElementById('plugin-run').disabled=true;
+  showPluginOutput({status:'running'});
+  try { const response=await fetch('/api/plugins/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plugin_id:pluginsState.selected.id,options})}); const result=await response.json(); if(!response.ok) throw new Error(result.error || 'plugin start failed'); pollPlugins(); }
+  catch(error) { status.textContent=error.message; document.getElementById('plugin-run').disabled=false; }
+}
+function usePluginResult() {
+  const output=document.getElementById('plugin-output').value;
+  if(!output || document.getElementById('plugin-use-patch').disabled) return;
+  initPatch();
+  if(patchDraft.value!==patchOriginal.value && patchDraft.value!==output &&
+     !confirm('Replace your current patch draft with the plugin result?')) return;
+  patchDraft.value=output;
+  persistPatch();
+  switchView('patch');
+}
 
 function statementTarget(sid) {
   const prefix = activeView === 'flow' ? 'flow-stmt-' : 'stmt-';
@@ -1699,8 +2097,9 @@ function targetFor(href) {
 }
 document.addEventListener('click', event => {
   const anchor=event.target.closest('a.jump'); if (!anchor) return; event.preventDefault();
-  const target=targetFor(anchor.getAttribute('href')); if (!target) return;
+  let target=targetFor(anchor.getAttribute('href')); if (!target) return;
   historyStack.push({view:activeView,top:window.scrollY});
+  if (!target.getClientRects().length) target=target.closest('.statement-unit') || target;
   target.scrollIntoView({behavior:'smooth',block:'center'}); target.classList.add('flash'); setTimeout(() => target.classList.remove('flash'),900);
 });
 function goBack() {
@@ -1744,7 +2143,7 @@ function renderAnalysisList() {
   });
 }
 function jumpToSource(sid) {
-  historyStack.push({view:activeView,top:0}); switchView('source');
+  historyStack.push({view:activeView,top:window.scrollY}); switchView('source');
   requestAnimationFrame(() => { const target=document.getElementById('stmt-'+sid); target?.scrollIntoView({behavior:'smooth',block:'center'}); target?.closest('.statement-unit')?.classList.add('flash'); });
 }
 function appendXrefGroup(container,title,references) {
@@ -1768,8 +2167,8 @@ function renderAnalysisDetail(item) {
   } else appendXrefGroup(analysisDetail,'References',item.references);
 }
 function exportProject() {
-  project.analysis={xrefs:xrefData,cfg:graphData}; const blob=new Blob([JSON.stringify(project,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=document.createElement('a');
-  link.href=url; link.download=document.title.replace(/\.[^.]+$/,'')+'.luare.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url),1000);
+  const blob=new Blob([JSON.stringify(project,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=document.createElement('a');
+  link.href=url; link.download=document.title.replace(/\\.[^.]+$/,'')+'.luare.json'; link.click(); setTimeout(() => URL.revokeObjectURL(url),1000);
 }
 async function importProject(event) {
   const file=event.target.files?.[0]; if (!file) return;
@@ -1780,8 +2179,12 @@ async function importProject(event) {
 
 const patchState = {initialized:false,storageKey:'luare-patch:'+sourceDigest};
 const patchOriginal=document.getElementById('patch-original'), patchDraft=document.getElementById('patch-draft'), patchStatus=document.getElementById('patch-status');
-function patchFilename() { return sourceName.replace(/\.lua$/i,'')+'.patched.lua'; }
+function patchFilename() {
+  const stem=sourceName.replace(/\\.luau?$/i,'');
+  return /\\.luau$/i.test(sourceName)?stem+'.patched.luau':stem+'.patched.lua';
+}
 function updatePatchStatus(message) {
+  if (typeof message!=='string' && patchState.unsaved) { patchStatus.textContent='Browser storage unavailable · download to keep edits'; return; }
   if (message) { patchStatus.textContent=message; return; }
   const original=originalSource.split(/\\r?\\n/), draft=patchDraft.value.split(/\\r?\\n/), count=Math.max(original.length,draft.length);
   let changed=0; for (let index=0; index<count; index++) if (original[index]!==draft[index]) changed++;
@@ -1792,19 +2195,20 @@ function applyPatchPreview() {
   const counts=new Map(); statementInfo.forEach(item => counts.set(item.line,(counts.get(item.line)||0)+1));
   let ambiguous=0;
   statementInfo.forEach(item => {
-    const canMap=compatible && counts.get(item.line)===1, text=canMap ? (patchedLines[item.line-1] ?? '').trim() : originalStatementText[item.sid];
+    const canMap=compatible && counts.get(item.line)===1, text=canMap && originalLines[item.line-1]!==patchedLines[item.line-1] ? (patchedLines[item.line-1] ?? '').trim() : originalStatementText[item.sid];
     if (!canMap && originalLines[item.line-1]!==patchedLines[item.line-1]) ambiguous++;
+    if (statementText[item.sid]===text) return;
     statementText[item.sid]=text;
     for (const prefix of ['stmt-','flow-stmt-']) { const row=document.getElementById(prefix+item.sid),code=row?.querySelector('code'); if (code) { if (text===originalStatementText[item.sid]) code.innerHTML=item.html; else code.textContent=text; } }
     const debugCode=debugSource.querySelector(`.debug-source-row[data-sid="${item.sid}"] .debug-code`); if (debugCode) { if (text===originalStatementText[item.sid]) debugCode.innerHTML=item.html; else debugCode.textContent=text; }
   });
   graphData.nodes.forEach(node => { if (node.statements) node.text=node.statements.map(sid => statementText[sid] || '').join('\\n'); });
-  if (graph.initialized) { renderGraphNodes(); drawEdges(); }
+  if (graph.initialized) graph.traceDirty=true;
   if (trace.initialized) renderTraceList();
-  const modified=patchDraft.value!==originalSource, note=document.getElementById('patch-note');
+  const modified=patchDraft.value!==patchOriginal.value, note=document.getElementById('patch-note');
   note.textContent=!modified?'Browser-only draft · current debug process is unchanged':!compatible?'Preview unavailable after adding/removing lines · download and re-analyze':ambiguous?'Some multi-statement lines remain original · CFG/XREF still use original analysis':'Source/Flow/Graph preview updated · CFG/XREF still use original analysis';
 }
-function persistPatch() { try { if (patchDraft.value===originalSource) localStorage.removeItem(patchState.storageKey); else localStorage.setItem(patchState.storageKey,patchDraft.value); } catch (_) {} applyPatchPreview(); updatePatchStatus(); }
+function persistPatch() { patchState.unsaved=false; try { if (patchDraft.value===patchOriginal.value) localStorage.removeItem(patchState.storageKey); else localStorage.setItem(patchState.storageKey,patchDraft.value); } catch (_) { patchState.unsaved=true; } applyPatchPreview(); updatePatchStatus(); }
 function initPatch() {
   if (patchState.initialized) return; patchState.initialized=true; patchOriginal.value=originalSource;
   try { patchDraft.value=localStorage.getItem(patchState.storageKey) ?? originalSource; } catch (_) { patchDraft.value=originalSource; }
@@ -1816,9 +2220,10 @@ function initPatch() {
   const sync=(source,target) => { target.scrollTop=source.scrollTop; target.scrollLeft=source.scrollLeft; };
   patchOriginal.addEventListener('scroll',() => sync(patchOriginal,patchDraft)); patchDraft.addEventListener('scroll',() => sync(patchDraft,patchOriginal));
   document.getElementById('patch-save').addEventListener('click',downloadPatch);
-  document.getElementById('patch-reset').addEventListener('click',() => { if (patchDraft.value!==originalSource && !confirm('Discard the browser patch draft?')) return; patchDraft.value=originalSource; persistPatch(); });
+  document.getElementById('patch-reset').addEventListener('click',() => { if (patchDraft.value!==patchOriginal.value && !confirm('Discard the browser patch draft?')) return; patchDraft.value=originalSource; persistPatch(); });
   document.getElementById('patch-copy').addEventListener('click',async () => { try { await navigator.clipboard.writeText(patchDraft.value); updatePatchStatus('Copied patched source'); setTimeout(updatePatchStatus,1200); } catch (_) { updatePatchStatus('Clipboard permission denied'); } });
-  applyPatchPreview(); updatePatchStatus();
+  if (patchDraft.value!==patchOriginal.value) applyPatchPreview();
+  updatePatchStatus();
 }
 function downloadPatch() {
   const blob=new Blob([patchDraft.value],{type:'text/x-lua;charset=utf-8'}),url=URL.createObjectURL(blob),link=document.createElement('a');
@@ -1826,7 +2231,7 @@ function downloadPatch() {
 }
 
 const traceSession = traceData || {events:[],console:[],stderr:[],exit_code:null};
-const trace = {initialized:false,index:0,events:traceSession.events || [],lastLiveCount:0,polling:false,cursorLine:null,breakpoints:new Set(),liveSnapshot:null,liveEditable:false,waitingInput:false,exited:false};
+const trace = {initialized:false,index:0,events:traceSession.events || [],lastLiveCount:0,polling:false,cursorLine:null,breakpoints:new Set(),liveSnapshot:null,liveEditable:false,waitingInput:false,approvalPending:null,exited:false};
 const traceEvents=document.getElementById('trace-events'), debugInspector=document.getElementById('debug-inspector'), debugSource=document.getElementById('debug-source');
 function eventSid(event) { return event?.sid || event?.statements?.[0] || null; }
 function sourceRowsAtLine(line) { return [...debugSource.querySelectorAll(`.debug-source-row[data-line="${line}"]`)]; }
@@ -1913,7 +2318,7 @@ function renderTraceList() {
     const seq=document.createElement('span'); seq.className='trace-seq'; seq.textContent='#'+(event.seq ?? index+1);
     const kind=document.createElement('span'); kind.className='trace-kind'; kind.textContent=event.event || 'event';
     const location=document.createElement('span'); location.className='trace-location'; location.textContent=event.sid ? '@'+event.sid : event.line ? 'line '+event.line : '—';
-    const code=document.createElement('span'); code.className='trace-code'; code.textContent=statementText[eventSid(event)] || event.message || event.function_name || event.target || '';
+    const code=document.createElement('span'); code.className='trace-code'; code.textContent=event.symbolic_source || event.pseudo_source || statementText[eventSid(event)] || event.message || event.function_name || event.target || '';
     row.append(seq,kind,location,code); row.addEventListener('click',() => selectTrace(index)); row.addEventListener('dblclick',showTraceSource); traceEvents.appendChild(row);
   }
   traceEvents.querySelector('.selected')?.scrollIntoView({block:'nearest'});
@@ -1924,11 +2329,22 @@ function renderTraceInspector(event) {
   const grid=document.createElement('div'); grid.className='inspect-grid';
   const snapshot=liveDebug && trace.liveSnapshot ? trace.liveSnapshot : event, editable=liveDebug && trace.liveEditable;
   const state=document.createElement('div'); state.className='variables-state'+(editable?'':' readonly');
-  state.textContent=editable ? `Current frame @ line ${snapshot?.line ?? '?'} · Locals and upvalues can be changed with Edit` : trace.waitingInput ? 'Target is waiting inside io.read(); submit program input before editing the next paused frame' : liveDebug ? 'Variables are read-only while the target is running or after it exits' : 'Recorded snapshots are read-only';
+  state.textContent=trace.approvalPending ? 'Execution thread is suspended before a protected operation.' : editable ? `Current frame @ line ${snapshot?.line ?? '?'} · Locals and upvalues can be changed with Edit` : trace.waitingInput ? 'Target is waiting inside io.read(); submit program input before editing the next paused frame' : liveDebug ? 'Variables are read-only while the target is running or after it exits' : 'Recorded snapshots are read-only';
   grid.appendChild(state);
+  if (event.event==='approval_required') {
+    const panel=document.createElement('section'); panel.className='panel approval-panel';
+    const title=document.createElement('h3'); title.textContent=`Approval required · ${event.capability || 'protected operation'}`;
+    const call=document.createElement('div'); call.className='approval-call'; call.textContent=event.pseudo_source || event.callee || '';
+    const effects=document.createElement('div'); effects.className='approval-effects'; effects.textContent='Direct effects:\\n'+JSON.stringify(event.effects || [],null,2);
+    const actions=document.createElement('div'); actions.className='approval-actions';
+    const deny=document.createElement('button'),approve=document.createElement('button'); deny.className='deny'; approve.className='approve'; deny.textContent='Deny'; approve.textContent='Allow once';
+    const active=trace.approvalPending===event.request_id; deny.disabled=!active; approve.disabled=!active;
+    deny.addEventListener('click',()=>sendLiveCommand('deny '+event.request_id)); approve.addEventListener('click',()=>sendLiveCommand('approve '+event.request_id));
+    actions.append(deny,approve); panel.append(title,call,effects,actions); grid.appendChild(panel);
+  }
   grid.append(renderValues(editable?'Current Locals · editable':'Locals',snapshot?.locals,'local',editable),renderValues(editable?'Current Upvalues · editable':'Upvalues',snapshot?.upvalues,'upvalue',editable));
   const meta=makePanel('Event',true), list=document.createElement('dl'); list.className='event-meta';
-  [['Event',event.event],['Sequence',event.seq],['Statement',event.sid || event.statements?.join(', ')],['Source line',event.line],['Function',event.function_name],['Call depth',event.depth],['Message',event.message]].forEach(([key,value]) => {
+  [['Event',event.event],['Sequence',event.seq],['Request',event.request_id],['Capability',event.capability],['Callee',event.callee],['Symbolic source',event.symbolic_source],['Pseudo-source',event.pseudo_source],['Registers',event.registers ? JSON.stringify(event.registers) : null],['Decision',event.decision],['Statement',event.sid || event.statements?.join(', ')],['Source line',event.line],['Function',event.function_name],['Call depth',event.depth],['Message',event.message]].forEach(([key,value]) => {
     if (value===undefined || value===null) return; const dt=document.createElement('dt'),dd=document.createElement('dd'); dt.textContent=key; dd.textContent=String(value); list.append(dt,dd);
   });
   meta.body.appendChild(list); grid.appendChild(meta.panel);
@@ -1982,16 +2398,17 @@ async function pollLiveState() {
   try {
     const response=await fetch('/api/state',{cache:'no-store'}), state=await response.json();
     traceSession.events=state.events || []; traceSession.console=state.console || []; traceSession.stderr=state.stderr || []; trace.events=traceSession.events;
-    const exited=state.process_exit!==null || state.current?.event==='session_end' || state.current?.event==='error',waitingInput=!state.running && state.current?.event==='input_request';
-    trace.liveSnapshot=state.last_pause || trace.liveSnapshot; trace.waitingInput=waitingInput; trace.exited=exited; trace.liveEditable=!state.running && !waitingInput && !exited && !!trace.liveSnapshot;
+    const notStarted=!!state.not_started,exited=state.process_exit!==null || state.current?.event==='session_end' || state.current?.event==='error',waitingInput=!state.running && state.current?.event==='input_request',approvalPending=!state.running && state.current?.event==='approval_required' ? state.current.request_id : null;
+    trace.liveSnapshot=state.last_pause || trace.liveSnapshot; trace.waitingInput=waitingInput; trace.approvalPending=approvalPending; trace.exited=exited; trace.liveEditable=!state.running && !waitingInput && !approvalPending && !exited && !!trace.liveSnapshot;
     const changed=trace.events.length!==trace.lastLiveCount; trace.lastLiveCount=trace.events.length;
     if (changed && trace.events.length) selectTrace(trace.events.length-1);
     else if (!trace.events.length) { renderTraceList(); renderTraceInspector(null); }
     else renderTraceInspector(trace.events[trace.index]);
-    setLiveControls(state.running,exited,waitingInput);
+    setLiveControls(state.running || !!approvalPending,exited,waitingInput);
+    if (notStarted) document.getElementById('live-status').textContent='Not started';
     if (waitingInput && document.activeElement!==document.getElementById('live-input')) document.getElementById('live-input').focus();
     if (state.error) document.getElementById('live-status').textContent=state.error;
-    const lines=trace.events.filter(event => event.event==='line').length; document.getElementById('trace-summary').textContent=`${lines} line events · ${state.running?'running':exited?'stopped':'paused'}`;
+    const lines=trace.events.filter(event => event.event==='line').length; document.getElementById('trace-summary').textContent=`${lines} line events · ${state.running?'running':approvalPending?'approval required':exited?'stopped':'paused'}`;
   } catch (error) {
     document.getElementById('live-status').textContent='Disconnected';
   } finally {
@@ -2001,7 +2418,7 @@ async function pollLiveState() {
 async function sendLiveCommand(command) {
   if (!liveDebug) return; trace.liveEditable=false; renderTraceInspector(trace.events[trace.index]); setLiveControls(true,false);
   try {
-    const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command})});
+    const response=await fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command,digest:sourceDigest})});
     if (!response.ok) { const result=await response.json(); throw new Error(result.error || 'command rejected'); }
     return true;
   } catch (error) {
@@ -2018,6 +2435,7 @@ async function toggleBreakpoint(line=trace.cursorLine) {
 }
 function runToCursor() { if (trace.cursorLine) sendLiveCommand('runto '+trace.cursorLine); }
 function restartDebug() {
+  if (appMode && !confirm('Start the Lua 5.3 debugger? This executes the opened snapshot. Only run trusted code.')) return;
   trace.liveSnapshot=null; trace.liveEditable=false; trace.waitingInput=false; trace.exited=false; trace.lastLiveCount=0;
   sendLiveCommand('restart');
 }
@@ -2048,12 +2466,20 @@ const scopeSelect=document.getElementById('scope-select');
 function numericId(id) { return parseInt(id.slice(2),16); }
 function edgeClass(label) { return label.startsWith('call ') ? 'call' : label.replace(/[^a-z]/gi,'-').toLowerCase(); }
 
+const statementLines=new Map(statementInfo.map(s=>[s.sid,s.line]));
+const observedLines=new Set(), observedSteps=new Map();
 function initGraph() {
   if (graph.initialized) return; graph.initialized=true;
   const scopes=[...new Set(graphData.nodes.map(node => node.scope))].sort((a,b) => a==='<main>'?-1:b==='<main>'?1:a.localeCompare(b));
   [{value:'<main>',label:'Main'},{value:'*',label:'All scopes'},...scopes.filter(scope => scope!=='<main>').map(scope => ({value:scope,label:scope}))]
     .forEach(item => { const option=document.createElement('option'); option.value=item.value; option.textContent=item.label; scopeSelect.appendChild(option); });
-  scopeSelect.value='<main>'; scopeSelect.addEventListener('change',() => { graph.page=0; rebuildGraph(); }); rebuildGraph();
+  scopeSelect.value='<main>';
+  if (__STATIC_PREVIEW__) {
+    const sizes=new Map();
+    for(const n of graphData.nodes) sizes.set(n.scope,(sizes.get(n.scope)||0)+1);
+    if(sizes.size) scopeSelect.value=[...sizes].sort((a,b)=>b[1]-a[1])[0][0];
+  }
+  scopeSelect.addEventListener('change',() => { graph.page=0; rebuildGraph(); }); rebuildGraph();
 }
 function rebuildGraph() {
   const scope=scopeSelect.value;
@@ -2063,7 +2489,7 @@ function rebuildGraph() {
   graph.visibleNodes=graph.scopeNodes.slice(pageStart,pageEnd);
   const ids=new Set(graph.visibleNodes.map(node => node.id));
   graph.visibleEdges=graphData.edges.filter(edge => ids.has(edge.from) && ids.has(edge.to));
-  graph.positions.clear(); layoutGraph(); renderGraphNodes(); drawEdges();
+  graph.positions.clear(); renderGraphNodes(); layoutGraph(); drawEdges();
   document.getElementById('graph-page').textContent=`${graph.page+1} / ${pageCount}`;
   document.getElementById('graph-prev').disabled=graph.page===0;
   document.getElementById('graph-next').disabled=graph.page>=pageCount-1;
@@ -2080,14 +2506,32 @@ function layoutGraph() {
   }));
   const rows=new Map();
   graph.visibleNodes.forEach(node => { const rank=depth.get(node.id); if (!rows.has(rank)) rows.set(rank,[]); rows.get(rank).push(node); });
-  [...rows.entries()].sort((a,b) => a[0]-b[0]).forEach(([rank,nodes]) => nodes.forEach((node,column) => graph.positions.set(node.id,{x:40+column*320,y:40+rank*135})));
+  // Size each rank from rendered text, including wrapped and multi-statement blocks.
+  const elements=new Map([...nodesLayer.children].map(el=>[el.dataset.id,el]));
+  let y=40;
+  for (const [,nodes] of [...rows.entries()].sort((a,b)=>a[0]-b[0])) {
+    let h=0;
+    nodes.forEach((node,column)=>{
+      const x=40+(column-(nodes.length-1)/2)*348;
+      const el=elements.get(node.id);
+      h=Math.max(h,el.offsetHeight);
+      graph.positions.set(node.id,{x,y});
+      el.style.transform='translate('+x+'px,'+y+'px)';
+    });
+    y+=h+62;
+  }
 }
 function renderGraphNodes() {
   nodesLayer.textContent=''; const controls=new Set(['if','elseif','else','while','for','repeat','until']);
   graph.visibleNodes.forEach(node => {
-    const position=graph.positions.get(node.id), element=document.createElement('div');
+    const element=document.createElement('div');
     element.className='graph-node'+(controls.has(node.kind)?' control':'')+(node.kind==='terminal'?' terminal':''); element.dataset.id=node.id;
-    element.style.transform=`translate(${position.x}px,${position.y}px)`;
+    const seen=node.statements.some(sid=>observedLines.has(statementLines.get(sid)));
+    element.classList.toggle('observed',seen);
+    if (seen) {
+      const lines=[...new Set(node.statements.map(sid=>statementLines.get(sid)))].filter(n=>observedSteps.has(n));
+      element.title=lines.map(n=>'L'+n+' · '+observedSteps.get(n)+' VM steps on this source line').join(' / ');
+    }
     const head=document.createElement('div'); head.className='node-head';
     const anchor=document.createElement('span'); anchor.textContent='@'+node.id;
     const line=document.createElement('span'); line.className='node-line'; line.textContent='src:'+node.line+(node.end_line!==node.line?'–'+node.end_line:''); head.append(anchor,line);
@@ -2102,9 +2546,15 @@ function drawEdges() {
     const source=byId.get(edge.from), target=byId.get(edge.to); if (!source || !target) return;
     const a=graph.positions.get(edge.from), b=graph.positions.get(edge.to);
     const sx=a.x+source.offsetWidth/2, sy=a.y+source.offsetHeight, tx=b.x+target.offsetWidth/2, ty=b.y;
-    const bend=Math.max(45,Math.abs(ty-sy)*.45), path=document.createElementNS(ns,'path');
+    const bend=Math.max(20,Math.abs(ty-sy)*.45), path=document.createElementNS(ns,'path');
     path.setAttribute('d',`M ${sx} ${sy} C ${sx} ${sy+bend}, ${tx} ${ty-bend}, ${tx} ${ty}`); path.setAttribute('class','graph-edge '+edgeClass(edge.label)); edgeSvg.appendChild(path);
     const label=document.createElementNS(ns,'text'); label.setAttribute('x',String((sx+tx)/2+5)); label.setAttribute('y',String((sy+ty)/2-5));
+    if (ty<=sy) {
+      const side=Math.max(a.x+source.offsetWidth,b.x+target.offsetWidth)+30;
+      const midY=(b.y+target.offsetHeight/2);
+      path.setAttribute('d','M '+sx+' '+sy+' v18 H'+side+' V'+midY+' H'+(b.x+target.offsetWidth));
+      label.setAttribute('x',side+4);label.setAttribute('y',(sy+midY)/2);
+    }
     label.setAttribute('class','edge-label'); label.textContent=edge.label; edgeSvg.appendChild(label);
   });
 }
@@ -2116,7 +2566,7 @@ function setZoom(next,clientX=viewport.clientWidth/2,clientY=viewport.clientHeig
 function fitGraph() {
   if (!graph.visibleNodes.length) return; const elements=[...nodesLayer.children];
   const bounds=elements.reduce((box,element) => { const p=graph.positions.get(element.dataset.id); return {minX:Math.min(box.minX,p.x),minY:Math.min(box.minY,p.y),maxX:Math.max(box.maxX,p.x+element.offsetWidth),maxY:Math.max(box.maxY,p.y+element.offsetHeight)}; },{minX:Infinity,minY:Infinity,maxX:-Infinity,maxY:-Infinity});
-  const padding=70,width=bounds.maxX-bounds.minX,height=bounds.maxY-bounds.minY;
+  const padding=80,width=bounds.maxX-bounds.minX,height=bounds.maxY-bounds.minY;
   graph.scale=Math.max(.15,Math.min(1.25,(viewport.clientWidth-padding*2)/width,(viewport.clientHeight-padding*2)/height));
   graph.panX=(viewport.clientWidth-width*graph.scale)/2-bounds.minX*graph.scale; graph.panY=(viewport.clientHeight-height*graph.scale)/2-bounds.minY*graph.scale; applyTransform();
 }
@@ -2145,24 +2595,32 @@ document.getElementById('graph-next').addEventListener('click',() => { if ((grap
 document.getElementById('fit-graph').addEventListener('click',fitGraph);
 document.getElementById('reset-graph').addEventListener('click',rebuildGraph);
 initPatch();
-if (liveDebug) switchView('debug');
+if (liveDebug && !appMode) switchView('debug');
+if (__STATIC_PREVIEW__) {
+  document.querySelectorAll('.tab[data-view="patch"], .tab[data-view="debug"], .tab[data-view="logger"]').forEach(t=>t.hidden=true);
+  requestAnimationFrame(()=>switchView('graph'));
+}
 </script></body></html>'''
-    return (
-        page.replace("__TITLE__", html.escape(title))
-        .replace("__SOURCE_ROWS__", "".join(source_rows))
-        .replace("__FLOW_ROWS__", "".join(runtime_rows))
-        .replace("__SYMBOL_MAP__", symbol_map)
-        .replace("__CFG_JSON__", cfg_json)
-        .replace("__XREF_JSON__", xref_json)
-        .replace("__TRACE_JSON__", trace_json)
-        .replace("__STATEMENT_TEXT_JSON__", statement_text_json)
-        .replace("__STATEMENT_INFO_JSON__", statement_info_json)
-        .replace("__SOURCE_TEXT_JSON__", source_text_json)
-        .replace("__SOURCE_NAME_JSON__", source_name_json)
-        .replace("__SOURCE_DIGEST_JSON__", source_digest_json)
-        .replace("__LIVE_DEBUG__", live_debug_json)
-        .replace("__PROJECT_JSON__", project_json)
-    )
+    # One pass prevents tokens in filenames and guest text from expanding as markup.
+    fields = {
+        "__TITLE__": html.escape(title),
+        "__SOURCE_ROWS__": "".join(source_rows),
+        "__FLOW_ROWS__": "".join(runtime_rows),
+        "__SYMBOL_MAP__": symbol_map,
+        "__CFG_JSON__": cfg_json,
+        "__XREF_JSON__": xref_json,
+        "__TRACE_JSON__": trace_json,
+        "__STATEMENT_INFO_JSON__": statement_info_json,
+        "__SOURCE_TEXT_JSON__": source_text_json,
+        "__SOURCE_NAME_JSON__": source_name_json,
+        "__SOURCE_DIGEST_JSON__": source_digest_json,
+        "__LIVE_DEBUG__": live_debug_json,
+        "__APP_MODE__": app_mode_json,
+        "__SHARED_FLOW__": "true" if shared_flow else "false",
+        "__STATIC_PREVIEW__": "true" if static_preview else "false",
+        "__PROJECT_JSON__": project_json,
+    }
+    return re.sub(r"__[A-Z_]+__", lambda m: fields.get(m[0], m[0]), enhance_workspace(page))
 
 
 def collect_trace(
@@ -2226,7 +2684,10 @@ def collect_trace(
         source_line = event.get("line")
         candidates = line_map.get(source_line, []) if isinstance(source_line, int) else []
         if candidates:
-            event["statements"] = candidates
+            event["statement_count"] = len(candidates)
+            event["statements"] = candidates[:MAX_EVENT_STATEMENTS]
+            if len(candidates) > MAX_EVENT_STATEMENTS:
+                event["statements_truncated"] = True
             if len(candidates) == 1:
                 event["sid"] = candidates[0]
         events.append(event)
@@ -2248,6 +2709,92 @@ def collect_trace(
     }
 
 
+class SymbolicRuntime:
+    """Shadow-register expression recovery for patched-VM instruction events."""
+
+    MAX_EXPRESSION = 768
+
+    def __init__(self):
+        self.frames: dict[str, dict[int, str]] = {}
+
+    @staticmethod
+    def literal(value) -> str:
+        if value is None:
+            return "nil"
+        if value is True:
+            return "true"
+        if value is False:
+            return "false"
+        if isinstance(value, str):
+            if value.startswith("<") and value.endswith(">"):
+                return value
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    @classmethod
+    def bounded(cls, expression: str) -> str:
+        if len(expression) <= cls.MAX_EXPRESSION:
+            return expression
+        return expression[: cls.MAX_EXPRESSION - 18] + "...<truncated>"
+
+    def enrich(self, event: dict) -> dict:
+        if event.get("event") != "vm_instruction":
+            return event
+        frame_id = str(event.get("frame", "default"))
+        if event.get("pc") == 0:
+            self.frames[frame_id] = {}
+        shadow = self.frames.setdefault(frame_id, {})
+        operands = event.get("operands") or {}
+        registers = event.get("registers") or {}
+        a, b, c = (int(operands.get(name, 0)) for name in ("A", "B", "C"))
+
+        def register(index: int) -> str:
+            return shadow.get(index, f"R{index}")
+
+        def operand(index: int, constant: bool, runtime_key: str) -> str:
+            return self.literal(registers.get(runtime_key)) if constant else register(index)
+
+        left = operand(b, bool(operands.get("B_constant")), "B_value")
+        right = operand(c, bool(operands.get("C_constant")), "C_value")
+        opcode = event.get("opcode")
+        expression = None
+        statement = event.get("pseudo_source") or opcode or "instruction"
+        if opcode == "LOADK":
+            expression = self.literal(event.get("constant"))
+        elif opcode == "MOVE":
+            expression = register(b)
+        elif opcode == "GETUPVAL":
+            expression = f"U{b}"
+        elif opcode == "GETTABUP":
+            expression = f"U{b}[{right}]"
+        elif opcode == "GETTABLE":
+            expression = f"{register(b)}[{right}]"
+        elif opcode in {"ADD", "SUB", "MUL", "DIV", "IDIV", "MOD", "POW", "BAND", "BOR", "BXOR", "SHL", "SHR"}:
+            symbols = {"ADD": "+", "SUB": "-", "MUL": "*", "DIV": "/", "IDIV": "//", "MOD": "%", "POW": "^", "BAND": "&", "BOR": "|", "BXOR": "~", "SHL": "<<", "SHR": ">>"}
+            expression = f"({left} {symbols[opcode]} {right})"
+        elif opcode == "CONCAT":
+            expression = " .. ".join(register(index) for index in range(b, c + 1))
+        elif opcode in {"UNM", "BNOT", "NOT", "LEN"}:
+            symbols = {"UNM": "-", "BNOT": "~", "NOT": "not ", "LEN": "#"}
+            expression = f"{symbols[opcode]}{register(b)}"
+        elif opcode in {"CALL", "TAILCALL"}:
+            count = b - 1 if b else 0
+            arguments = ", ".join(register(a + index) for index in range(1, count + 1)) if b else "..."
+            expression = f"{register(a)}({arguments})"
+        elif opcode == "SETTABLE":
+            statement = f"{register(a)}[{left}] := {right}"
+        elif opcode == "RETURN":
+            count = b - 1 if b else 0
+            statement = "return " + (", ".join(register(a + index) for index in range(count)) if b else "...")
+
+        if expression is not None:
+            expression = self.bounded(expression)
+            shadow[a] = expression
+            statement = f"R{a} := {expression}" if opcode != "TAILCALL" else f"return {expression}"
+        event["symbolic_source"] = statement
+        return event
+
+
 class LiveDebugger:
     """Line-oriented controller for the Lua hook runner's live mode."""
 
@@ -2258,11 +2805,25 @@ class LiveDebugger:
         lua_executable: str = "lua",
         max_events: int = 20000,
         script_args: list[str] | None = None,
+        guard: bool = False,
+        vm_trace: bool = False,
+        working_directory: Path | None = None,
+        event_history_limit: int | None = None,
+        logger_profile: str | None = None,
+        snapshot: bytes | None = None,
+        snapshot_directory: Path | None = None,
     ):
         self.inp = inp.resolve()
         self.lua_executable = lua_executable
         self.max_events = max_events
         self.script_args = list(script_args or [])
+        self.guard = guard
+        self.vm_trace = vm_trace
+        self.working_directory = working_directory.resolve() if working_directory else self.inp.parent
+        self.event_history_limit = event_history_limit
+        self.logger_profile = logger_profile
+        self.snapshot = snapshot
+        self.snapshot_directory = snapshot_directory
         self.runner = Path(__file__).with_name("luare_trace.lua").resolve()
         self.line_map: dict[int, list[str]] = {}
         for st in stmts:
@@ -2272,10 +2833,32 @@ class LiveDebugger:
 
     def _spawn(self) -> None:
         self.events: list[dict] = []
+        self.artifacts: list[dict] = []
+        self._event_sequence = 0
         self.console: list[str] = []
+        self.symbolic = SymbolicRuntime()
+        runner_args = [self.lua_executable, str(self.runner), str(self.inp), str(self.max_events), "--luare-live"]
+        if self.guard:
+            runner_args.append("--luare-guard")
+        runner_args.extend(self.script_args)
+        child_env = os.environ.copy()
+        for key in ("LUARE_SNAPSHOT_PATH","LUARE_VM_TRACE","LUARE_VM_SOURCE","LUARE_LOGGER_PROFILE"):
+            child_env.pop(key,None)
+        if self.snapshot is not None:
+            import tempfile
+            if self.snapshot_directory is None:
+                raise ValueError("missing snapshot directory")
+            with tempfile.NamedTemporaryFile(dir=self.snapshot_directory,suffix=".lua",delete=False) as stream:
+                stream.write(self.snapshot)
+                child_env["LUARE_SNAPSHOT_PATH"]=stream.name
+        if self.vm_trace:
+            child_env["LUARE_VM_TRACE"] = "1"
+            child_env["LUARE_VM_SOURCE"] = "@" + str(self.inp)
+        if self.logger_profile:
+            child_env["LUARE_LOGGER_PROFILE"] = self.logger_profile
         self.process = subprocess.Popen(
-            [self.lua_executable, str(self.runner), str(self.inp), str(self.max_events), "--luare-live", *self.script_args],
-            cwd=str(self.inp.parent),
+            runner_args,
+            cwd=str(self.working_directory),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -2283,6 +2866,7 @@ class LiveDebugger:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=child_env,
         )
 
     def restart(self) -> None:
@@ -2291,23 +2875,64 @@ class LiveDebugger:
         self._spawn()
 
     def _map_event(self, event: dict) -> dict:
+        event = self.symbolic.enrich(event)
         source_line = event.get("line")
         candidates = self.line_map.get(source_line, []) if isinstance(source_line, int) else []
         if candidates:
-            event["statements"] = candidates
+            event["statement_count"] = len(candidates)
+            event["statements"] = candidates[:MAX_EVENT_STATEMENTS]
+            if len(candidates) > MAX_EVENT_STATEMENTS:
+                event["statements_truncated"] = True
             if len(candidates) == 1:
                 event["sid"] = candidates[0]
         return event
 
+    @staticmethod
+    def _logged_literal(value, kind):
+        if kind == "string" and isinstance(value, str):
+            return '"' + ''.join(("\\" + c if c in '"\\' else "\\%03d" % ord(c)
+                                  if ord(c) < 32 else c) for c in value) + '"'
+        if value is None:
+            return "nil"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (int, float)):
+            return str(value)
+        return "nil --[[opaque value]]"
+
+    def _append_event(self, event: dict) -> None:
+        if event.get("behavior_kind") == "global_write" and "key_type" in event:
+            key = self._logged_literal(event.get("key"), event["key_type"])
+            value = self._logged_literal(event.get("value"), event.get("value_type"))
+            event["behavior_source"] = f"_ENV[{key}] = {value}"
+        self._event_sequence += 1
+        event["seq"] = self._event_sequence
+        self.events.append(event)
+        if event.get("event") == "decoded_chunk":
+            self.artifacts.append(event)
+        if self.event_history_limit and len(self.events) > self.event_history_limit + 1000:
+            del self.events[:1000]
+
     def read_until_stop(self, acknowledgements: set[str] | None = None) -> dict:
         prefix = "@@LUARE@@"
+        vm_prefix = "@@LUARE_VM@@"
         acknowledgements = acknowledgements or set()
         assert self.process.stdout is not None
         while True:
+            if self.logger_profile and len(self.console) >= 1024:
+                del self.console[:512]
             line = self.process.stdout.readline()
             if line == "":
                 return {"event": "process_exit", "exit_code": self.process.poll()}
             line = line.rstrip("\r\n")
+            if line.startswith(vm_prefix):
+                try:
+                    event = self._map_event(json.loads(line[len(vm_prefix):]))
+                except json.JSONDecodeError:
+                    self.console.append(line)
+                    continue
+                self._append_event(event)
+                continue
             marker = line.find(prefix)
             if marker < 0:
                 self.console.append(line)
@@ -2319,14 +2944,14 @@ class LiveDebugger:
             except json.JSONDecodeError:
                 self.console.append(line)
                 continue
-            self.events.append(event)
-            if event.get("paused") or event.get("event") in acknowledgements or event.get("event") in {"input_request", "session_end", "error"}:
+            self._append_event(event)
+            if event.get("paused") or event.get("event") in acknowledgements or event.get("event") in {"approval_required", "input_request", "session_end", "error"}:
                 return event
 
     def command(self, command: str) -> dict:
         if self.process.poll() is not None:
             return {"event": "process_exit", "exit_code": self.process.returncode}
-        if not re.match(r"^(?:step|over|out|continue|quit|break\s+\d+|clear\s+\d+|runto\s+\d+|input\s+(?:[0-9A-Fa-f]+|-)|set(?:local|upvalue)\s+\d+\s+lua\s+[0-9A-Fa-f]+)$", command):
+        if not re.match(r"^(?:step|over|out|continue|quit|break\s+\d+|clear\s+\d+|runto\s+\d+|(?:approve|deny)\s+\d+|input\s+(?:[0-9A-Fa-f]+|-)|set(?:local|upvalue)\s+\d+\s+lua\s+[0-9A-Fa-f]+)$", command):
             raise ValueError(f"unsupported debugger command: {command}")
         assert self.process.stdin is not None
         self.process.stdin.write(command + "\n")
@@ -2338,6 +2963,8 @@ class LiveDebugger:
         return {
             "version": 1,
             "mode": "live",
+            "guard": self.guard,
+            "vm_trace": self.vm_trace,
             "target": str(self.inp),
             "lua": self.lua_executable,
             "max_events": self.max_events,
@@ -2353,17 +2980,21 @@ class LiveDebugger:
         try:
             if self.process.poll() is None:
                 try:
-                    if self.events and self.events[-1].get("event") == "session_end":
+                    if self.events and self.events[-1].get("event") in ("session_end","error"):
                         self.process.wait(timeout=2)
                     else:
                         self.command("quit")
                         self.process.wait(timeout=2)
-                except (BrokenPipeError, subprocess.TimeoutExpired):
+                except (OSError, subprocess.TimeoutExpired):
                     self.process.terminate()
                     self.process.wait(timeout=2)
         finally:
             if self.process.stdin is not None:
-                self.process.stdin.close()
+                try:
+                    self.process.stdin.close()
+                except OSError:
+                    if self.process.poll() is None:
+                        raise
             if self.process.stdout is not None:
                 self.process.stdout.close()
 
@@ -2546,6 +3177,9 @@ def run_cli_debugger(debugger: LiveDebugger) -> dict:
         anchor = f" @{event['sid']}" if event.get("sid") else ""
         function = f" in {event['function_name']}" if event.get("function_name") else ""
         print(f"[{kind}]{anchor}{location}{function}")
+        if kind == "approval_required":
+            print(f"  {event.get('capability', 'protected operation')}: {event.get('pseudo_source', event.get('callee', ''))}")
+            print(f"  approve {event['request_id']}  or  deny {event['request_id']}")
         if kind in {"session_end", "error", "process_exit"}:
             if event.get("message"):
                 print(event["message"], file=sys.stderr)
@@ -2561,7 +3195,7 @@ def run_cli_debugger(debugger: LiveDebugger) -> dict:
                 print(f"  {item['name']} = {item['value']}")
             continue
         if command in {"help", "?", ""}:
-            print("s/step  n/over  o/out  c/continue  break N  clear N  locals  q/quit")
+            print("s/step  n/over  o/out  c/continue  break N  clear N  approve N  deny N  locals  q/quit")
             continue
         try:
             event = debugger.command(command)
@@ -2596,6 +3230,8 @@ def main():
     p.add_argument("--trace", action="store_true", help="execute the input under Lua and record a runtime trace")
     p.add_argument("--debug-cli", action="store_true", help="pause and control the Lua target in an interactive terminal debugger")
     p.add_argument("--debug-web", "--gui", dest="debug_web", action="store_true", help="open the live browser debugger GUI")
+    p.add_argument("--guard", action="store_true", help="suspend dangerous Lua operations until they are approved (live debugger only)")
+    p.add_argument("--vm-trace", action="store_true", help="record opcode/register pseudo-source events from the bundled patched Lua VM")
     p.add_argument("--no-browser", action="store_true", help="serve --gui without opening the default browser")
     p.add_argument("--host", default="127.0.0.1", help="host used by --gui (default: 127.0.0.1)")
     p.add_argument("--port", type=int, default=8765, help="port used by --gui (default: 8765)")
@@ -2606,6 +3242,16 @@ def main():
     p.add_argument("--script-arg", action="append", default=[], help="argument passed to the traced Lua script; repeatable")
     p.add_argument("--project", nargs="?", const=True, help="create/update a .luare.json analysis project; optional path")
     args = p.parse_args()
+    if args.guard and not (args.debug_web or args.debug_cli):
+        p.error("--guard requires --gui or --debug-cli")
+    if args.vm_trace and not (args.debug_web or args.debug_cli):
+        p.error("--vm-trace requires --gui or --debug-cli")
+    if args.vm_trace and args.lua == "lua":
+        runtime_name = "lua.exe" if os.name == "nt" else "lua"
+        bundled_runtime = Path(__file__).with_name("vendor") / "lua-5.3.6" / "src" / runtime_name
+        if not bundled_runtime.exists():
+            p.error(f"bundled patched Lua is not built: run the build command documented in README ({bundled_runtime})")
+        args.lua = str(bundled_runtime.resolve())
     html_out = None
     if args.html:
         html_out = Path(args.html) if isinstance(args.html, str) else args.input.with_name(args.input.stem + ".flow.html")
@@ -2642,6 +3288,8 @@ def main():
                 lua_executable=args.lua,
                 max_events=args.max_events,
                 script_args=args.script_arg,
+                guard=args.guard,
+                vm_trace=args.vm_trace,
             ) as debugger:
                 trace_data = serve_live_debugger(live_page, debugger, args.host, args.port, not args.no_browser)
         except FileNotFoundError:
@@ -2670,6 +3318,8 @@ def main():
                     lua_executable=args.lua,
                     max_events=args.max_events,
                     script_args=args.script_arg,
+                    guard=args.guard,
+                    vm_trace=args.vm_trace,
                 ) as debugger:
                     trace_data = run_cli_debugger(debugger)
             else:

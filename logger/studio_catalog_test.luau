@@ -1,0 +1,50 @@
+local avatar=game:GetService("AvatarCreationService")
+local rules=avatar:GetValidationRules()
+assert(rules.MeshRules.BodyPartMaxTriangles[Enum.AssetType.LeftArm]==1248)
+assert(typeof(rules.MeshRules.MeshVertColor)=="Color3")
+assert(typeof(rules.FullBodyRules.Bounds.Classic.MinSize)=="Vector3")
+assert(rules.AccessoryRules[Enum.AssetType.NeckAccessory].Attachments[1].Name=="NeckAttachment")
+rules.MeshRules.BodyPartMaxTriangles[Enum.AssetType.LeftArm]=0
+assert(avatar:GetValidationRules().MeshRules.BodyPartMaxTriangles[Enum.AssetType.LeftArm]==1248)
+local text=game:GetService("TextService")
+local arial=Font.fromEnum(Enum.Font.Arial)
+local faces=text:GetFamilyInfoAsync(arial.Family).Faces
+assert(faces[1].Weight==Enum.FontWeight.Regular and faces[2].Style==Enum.FontStyle.Italic)
+faces[1].Name="changed"
+assert(text:GetFamilyInfoAsync(arial.Family).Faces[1].Name=="Regular")
+assert(text:GetTextSizeOffsetAsync(14,arial)==0)
+local config=game:GetService("ConfigService")
+config:SetTestingValue("LoggerLocalProbe",42)
+config:ClearTestingValue("LoggerLocalProbe")
+assert(not pcall(function()return config:GetConfigAsync()end))
+local m=Instance.new("Model",workspace)
+local h=Instance.new("Humanoid",m)
+local d=Instance.new("HumanoidDescription")
+d.HeadScale=1.25
+d.HeadColor=Color3.fromRGB(30,20,10)
+d:SetEmotes({Wave={100}})
+h:ApplyDescriptionAsync(d)
+local old=h:FindFirstChildOfClass("HumanoidDescription")
+assert(old and old~=d and old.HeadScale==1.25)
+assert(m:FindFirstChildOfClass("BodyColors").HeadColor3==d.HeadColor)
+d.HeadScale=2
+assert(h:GetAppliedDescription().HeadScale==1.25)
+assert(h:GetAppliedDescription():GetEmotes().Wave[1]==100)
+h:ApplyDescriptionResetAsync(d)
+assert(old.Parent==nil and h:GetAppliedDescription().HeadScale==2)
+m:Destroy()
+local g=game:GetService("GeometryService")
+local a=Instance.new("Part")
+local b=Instance.new("Part")
+a.Size=Vector3.new(4,4,4)
+b.Size=a.Size
+b.Position=Vector3.new(2,0,0)
+local u=g:UnionAsync(a,{b})[1]
+local v=g:IntersectAsync(a,{b})[1]
+u.Position=Vector3.new(5,2,1)
+v.Size=Vector3.one
+u:SubstituteGeometry(v)
+assert(u.Size==Vector3.new(2,4,4) and u.Position==Vector3.new(5,2,1))
+assert(u.ExtentsCFrame.Position==Vector3.new(6,2,1))
+assert(#g:SeparateAsync({u})==2)
+print("QA","studio catalog ok")

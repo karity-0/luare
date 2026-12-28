@@ -1,0 +1,32 @@
+local w=workspace
+local a=Instance.new("Part",w)
+local b=Instance.new("Part",w)
+a.Anchored=true b.Anchored=true
+a.Size=Vector3.new(4,4,2)
+b.Size=Vector3.new(2,2,2)
+local z=Vector3.new(0,40,0)
+local dir=Vector3.new(0,0,20)
+local listener=a:GetPropertyChangedSignal("Position"):Connect(function()assert(b.Position==z)end)
+w:BulkMoveTo({a,b},{CFrame.new(z+dir*.5),CFrame.new(z)})
+task.wait()
+listener:Disconnect()
+assert(not pcall(w.BulkMoveTo,w,{a,b},{CFrame.identity,false}))
+assert(a.Position==z+dir*.5)
+local q=RaycastParams.new()
+q.FilterDescendantsInstances={b}
+local function test(r,dist)
+ assert(r and r.Instance==a)
+ assert(math.abs(r.Distance-dist)<.001 and r.Normal.Z<0)
+end
+test(w:Spherecast(z,1,dir,q),8)
+test(w:Spherecast(z+Vector3.new(2.5,0,0),1,dir,q),9-math.sqrt(.75))
+test(w:Blockcast(CFrame.new(z)*CFrame.Angles(0,math.pi/4,0),Vector3.one*2,dir,q),9-math.sqrt(2))
+test(w:Shapecast(b,dir),8)
+assert(not w:Spherecast(z,1,dir*.4,q))
+assert(not w:Spherecast(z+Vector3.new(0,0,8.5),1,dir,q))
+q.FilterDescendantsInstances={a,b}
+assert(not w:Blockcast(CFrame.new(z),Vector3.one,dir,q))
+assert(not pcall(w.Spherecast,w,z,-1,dir))
+assert(not pcall(w.Blockcast,w,CFrame.identity,Vector3.one*600,dir))
+a:Destroy() b:Destroy()
+print("QA","spatial ok")

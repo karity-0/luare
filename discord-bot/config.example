@@ -1,0 +1,8 @@
+# Copy this file to .env. Use a dedicated Discord application.
+DISCORD_TOKEN=
+DISCORD_GUILD_ID=
+
+# Comma-separated Discord user IDs. Empty allows the selected server.
+LUARE_USER_IDS=
+# Empty disables execution. Trace users must also pass LUARE_USER_IDS.
+LUARE_TRACE_USER_IDS=

@@ -1,0 +1,33 @@
+local c=Instance.new("Camera",workspace)
+assert(c.Focus.Position==Vector3.new(0,0,-5))
+local p=Vector3.new(100,100,0)
+c.Focus=CFrame.new(p)
+c.CFrame=CFrame.new(100,100,10)
+local a=Instance.new("Part",workspace)
+a.Anchored=true a.Size=Vector3.new(4,4,2) a.Position=p+Vector3.new(0,0,4)
+local b=a:Clone() b.Parent=workspace b.Position=p+Vector3.new(0,0,7)
+local hits=c:GetPartsObscuringTarget({p,p},{})
+assert(#hits==2 and hits[1]==b and hits[2]==a)
+assert(c:GetLargestCutoffDistance({})==6.5)
+assert(c:GetLargestCutoffDistance({workspace})==0)
+a.Transparency=1
+assert(c:GetLargestCutoffDistance({})==3.5)
+b.CanCollide=false
+assert(c:GetLargestCutoffDistance({})==0)
+a:Destroy() b:Destroy()
+c.Focus=CFrame.identity
+c.CFrame=CFrame.new(0,0,10)
+assert(not c:TiltUnits(0))
+assert(c:TiltUnits(2) and math.abs(c.CFrame.Position.Y+3.42020178)<.00001)
+c:PanUnits(2)
+assert(math.abs(c.CFrame.Position.X+9.396926)<.00001)
+c.CameraType=Enum.CameraType.Scriptable
+c:SetRoll(.5)
+assert(c:GetRoll()==.5 and c:GetRenderCFrame()~=c.CFrame)
+c.CameraType=Enum.CameraType.Fixed
+assert(c:GetRoll()==0 and c:GetRenderCFrame()==c.CFrame)
+c:ZoomToExtents(CFrame.new(1,2,3),Vector3.new(2,2,2))
+assert(c.Focus.Position==Vector3.new(1,2,3))
+assert(math.abs((c.CFrame.Position-c.Focus.Position).Magnitude-3.019738)<.0001)
+c:Destroy()
+print("QA","orbit ok")

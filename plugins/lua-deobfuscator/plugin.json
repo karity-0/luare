@@ -1,0 +1,49 @@
+{
+  "id": "lua-deobfuscator",
+  "name": "Lua Deobfuscator",
+  "version": "1.1.0",
+  "description": "Luau method maps, constant pools, string recovery and VM analysis.",
+  "entrypoint": "plugin.py",
+  "options": [
+    {
+      "id": "structures",
+      "label": "Luau structure",
+      "default": true
+    },
+    {
+      "id": "constant_arrays",
+      "label": "Constant arrays",
+      "default": true
+    },
+    {
+      "id": "dispatch",
+      "label": "Dispatch index",
+      "default": true
+    },
+    {
+      "id": "strings",
+      "label": "Strings",
+      "default": true
+    },
+    {
+      "id": "number_folding",
+      "label": "Number folding",
+      "default": true
+    },
+    {
+      "id": "cff_unflatten",
+      "label": "CFF unflatten",
+      "default": false
+    },
+    {
+      "id": "rename",
+      "label": "Rename variables",
+      "default": false
+    },
+    {
+      "id": "decompile",
+      "label": "VM decompile",
+      "default": false
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+local h=game:GetService("HapticService")
+local i,m=Enum.UserInputType.Keyboard,Enum.VibrationMotor.Large
+assert(not h:IsVibrationSupported(i) and not h:IsMotorSupported(i,m))
+assert(select("#",h:GetMotor(i,m))==0)
+local t={true,4.2}
+h:SetMotor(i,m,t,0.1,false,nil)
+t[1]=false
+local r=table.pack(h:GetMotor(i,m))
+assert(r.n==4 and r[1][1] and r[1][2]==4.2 and r[2]==Vector3.new(.1,0,0).X and r[3]==0 and r[4]==nil)
+r[1][2]=10
+h:SetMotor(i,m)
+assert(h:GetMotor(i,m)[2]==4.2)
+assert(select("#",h:GetMotor(i,"Small"))==0)
+h:SetMotor(i,m,nil)
+assert(select("#",h:GetMotor(i,m))==1 and h:GetMotor(i,m)==nil)
+local cycle={} cycle.loop=cycle
+assert(not pcall(h.SetMotor,h,i,m,cycle))
+local v=game:GetService("VRService")
+local u=game:GetService("UserInputService")
+assert(not v.VREnabled and not u.VREnabled)
+assert(v:GetUserCFrame(0)==CFrame.identity and u:GetUserCFrame("Head")==CFrame.identity)
+assert(not u:GetDeviceGravity():IsModifierKeyDown("Alt"))
+assert(not pcall(v.GetUserCFrame,v,Enum.KeyCode.A))
+v:SetTouchpadMode("Left","Touch")
+assert(v:GetTouchpadMode("Left")==Enum.VRTouchpadMode.Touch)
+assert(v:GetTouchpadMode("Right")==Enum.VRTouchpadMode.VirtualThumbstick)
+local p=CFrame.new(1,2,3)
+local got
+local c=v.NavigationRequested:Connect(function(...)got=table.pack(...)end)
+v:RequestNavigation(p,"Head")
+task.wait()
+assert(got and got.n==2 and got[1]==p and got[2]==Enum.UserCFrame.Head)
+c:Disconnect()
+local a=Instance.new("Actor")
+assert(not pcall(a.SendMessage,a,"topic"))
+a.Parent=workspace
+assert(not pcall(a.BindToMessage,a,"topic",function()end))
+a:SendMessage("topic",true)
+a:Destroy()
+assert(game:GetMessage()=="" and not game:GetRemoteBuildMode())
+assert(not pcall(game.BindToClose,game,2))
+print("QA","devices ok")

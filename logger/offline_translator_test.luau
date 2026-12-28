@@ -1,0 +1,18 @@
+local s=game:GetService("LocalizationService")
+local t=Instance.new("LocalizationTable")
+t:SetEntryValue("hello","Hello","","fr-fr","Bonjour")
+local tr=s:GetTranslatorForLocaleAsync("FR-fr")
+assert(tr.LocaleId=="fr-fr")
+assert(tr:Translate(workspace,"Hello")=="Hello")
+t.Parent=s
+assert(tr:Translate(workspace,"Hello")=="Bonjour")
+assert(tr:FormatByKey("hello")=="Bonjour")
+t:SetEntryValue("hello","Hello","","fr-fr","Salut")
+assert(tr:FormatByKey("hello")=="Salut")
+t.Parent=nil
+assert(tr:Translate(workspace,"Hello")=="Hello")
+assert(not pcall(function()tr:FormatByKey("hello")end))
+assert(not pcall(function()s:GetTranslatorForPlayer(nil)end))
+assert(s:GetTranslatorForPlayer(game:GetService("Players").LocalPlayer).LocaleId=="en-us")
+assert(not pcall(function()game:GetService("TextService"):GetFamilyInfoAsync("https://example.invalid/a")end))
+print("QA","offline translator ok")

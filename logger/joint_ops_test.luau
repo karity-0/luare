@@ -1,0 +1,51 @@
+local model=Instance.new("Model",workspace)
+local a=Instance.new("Part",model)
+local b=Instance.new("Part",model)
+a.Size=Vector3.one b.Size=Vector3.one b.Position=Vector3.yAxis
+model:MakeJoints()
+a:MakeJoints()
+local joints=a:GetJoints()
+assert(#joints==1 and joints[1]:IsA("Snap"))
+local rope=Instance.new("RopeConstraint",model)
+rope.Attachment0=Instance.new("Attachment",a)
+rope.Attachment1=Instance.new("Attachment",b)
+assert(#a:GetJoints()==2)
+model:BreakJoints()
+assert(#a:GetJoints()==1 and rope.Parent==model and not joints[1].Parent)
+joints[1].Parent=a
+assert(#a:GetJoints()==2)
+joints[1].Enabled=false
+assert(#a:GetJoints()==1)
+local bind=a.BindToCollisionSummaries
+local first=bind(a,function()end)
+local second=a:BindToCollisionSummaries(function()end)
+assert(first.Connected and second.Connected)
+first:Disconnect()
+assert(not first.Connected and second.Connected)
+model:Destroy()
+assert(not second.Connected)
+assert(not pcall(bind,Instance.new("Part"),function()end))
+local w=Instance.new("WireframeHandleAdornment")
+w:AddLine(Vector3.zero,Vector3.one)
+w:AddPath({Vector3.zero,Vector3.one},true)
+w:AddText(Vector3.zero,"origin")
+assert(not pcall(w.AddLines,w,{1,2}))
+w:Clear()
+local mesh=Instance.new("MeshPart")
+local copy=Instance.new("MeshPart")
+local size=copy.Size
+mesh.TextureID="rbxasset://textures/face.png"
+mesh.Size=Vector3.one
+copy:ApplyMesh(mesh)
+assert(copy.TextureID==mesh.TextureID and copy.TextureContent==mesh.TextureContent and copy.Size==size)
+assert(not pcall(copy.ApplyMesh,copy,Instance.new("Part")))
+assert(not pcall(function()copy.MeshId=""end))
+assert(not pcall(function()copy.TextureContent=""end))
+assert(not pcall(function()copy.TextureID=false end))
+copy.TextureID=12
+assert(copy.TextureID=="12" and copy.TextureContent.Uri=="12")
+copy.TextureContent=Content.none
+assert(copy.TextureID=="")
+assert(Instance.new("ProceduralModel"):ForceGeneration()==true)
+assert(not pcall(function()Instance.new("MakeupDescription"):GetAppliedInstance()end))
+print("QA","joint ops ok")

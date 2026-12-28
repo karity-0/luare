@@ -1,0 +1,21 @@
+local c=game:GetService("Chat")
+for _,e in Enum.ChatCallbackType:GetEnumItems() do
+    assert(select("#",c:InvokeChatCallback(e,1))==0)
+    c:RegisterChatCallback(e,function(...)return select("#",...),... end)
+    local r=table.pack(c:InvokeChatCallback(e,1,nil,"x",nil))
+    assert(r.n==5 and r[1]==4 and r[2]==1 and r[3]==nil and r[4]=="x" and r[5]==nil)
+    c:RegisterChatCallback(e,function(x)return x end)
+    local t={key=1}
+    local copy=c:InvokeChatCallback(e,t)
+    assert(copy~=t and copy.key==1)
+end
+local p=game:GetService("SocialService")
+assert(#p:GetPlayersByPartyId("unknown")==0)
+assert(not pcall(function()p:GetPlayersByPartyId(nil)end))
+assert(not pcall(function()game:GetService("PlayerViewService"):GetDeviceCameraCFrame(nil)end))
+assert(#game:GetService("DebuggerManager"):GetDebuggers()==0)
+assert(game:GetService("LiveSyncService")==nil)
+assert(game:GetService("ExplorerServiceVisibilityService")==nil)
+local ok,err=pcall(function()return game:GetService("RemoteCommandService"):GetExecutingPlayer()end)
+assert(not ok and string.find(err,"lacking capability RemoteCommand",1,true))
+print("QA","local callbacks ok")

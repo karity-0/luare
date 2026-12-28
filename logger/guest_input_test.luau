@@ -1,0 +1,61 @@
+-- Only affects the trace's own queue.
+local service = game:GetService("UserInputService")
+local input = service:CreateVirtualInput()
+local key = Enum.KeyCode.J
+assert(Enum.KeyCode.Unknown == Enum.KeyCode.None)
+assert(Enum.KeyCode:FromName("Unknown") == Enum.KeyCode.None)
+assert(Enum.Axis.Left == Enum.Axis.X and #Enum.Axis:GetEnumItems() == 3)
+assert(Enum.Material["Corroded Metal"] == Enum.Material.CorrodedMetal)
+local began, ended
+local n = 0
+service.InputBegan:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.Keyboard then
+        began = i
+        n += 1
+        assert(i.UserInputState == Enum.UserInputState.Begin)
+        assert(service:IsKeyDown(key))
+        assert(service:GetKeysPressed()[1] == i)
+    end
+end)
+service.InputEnded:Connect(function(i)
+    if i.KeyCode == key then ended = i end
+end)
+input:SendKey(true, key, false)
+assert(not service:IsKeyDown(key))
+task.wait()
+assert(n == 1 and began and not ended)
+assert(service:GetLastInputType() == Enum.UserInputType.Keyboard)
+local keys = service:GetKeysPressed()
+table.clear(keys)
+assert(#service:GetKeysPressed() == 1)
+input:SendKey(true, key)
+input:SendKey(false, key)
+task.wait()
+assert(n == 1 and began == ended)
+assert(ended.UserInputState == Enum.UserInputState.End)
+assert(not service:IsKeyDown(key) and #service:GetKeysPressed() == 0)
+local p = Vector2.new(123,177)
+local b = Enum.UserInputType.MouseButton1
+input:SendMouseButton(p,b,true)
+assert(not pcall(input.SendMouseButton,input,p,b,true))
+assert(not service:IsMouseButtonPressed(b))
+task.wait()
+assert(service:IsMouseButtonPressed(b) and service:GetMouseLocation() == p)
+assert(#service:GetMouseButtonsPressed() == 1)
+input:SendMouseButton(p,b,false)
+task.wait()
+assert(not service:IsMouseButtonPressed(b))
+local touch
+service.TouchStarted:Connect(function(i) touch = i end)
+input:SendTouch(1,Enum.UserInputState.Begin,p)
+task.wait()
+assert(touch and touch.UserInputState == Enum.UserInputState.Begin)
+input:SendTouch(1,Enum.UserInputState.Change,p+Vector2.one)
+task.wait()
+assert(touch.Delta == Vector3.new(1,1,0))
+input:SendTouch(1,Enum.UserInputState.End,p)
+task.wait()
+assert(touch.UserInputState == Enum.UserInputState.End)
+assert(not pcall(input.SendTouch,input,1,Enum.UserInputState.End,p))
+assert(not pcall(input.SendKey,input,true,Enum.KeyCode.Escape))
+print("QA", "guest input ok")
