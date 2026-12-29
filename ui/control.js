@@ -173,6 +173,23 @@ function readableTrace(rows, ranges, source=rows, nested=false){
     i=end+1;
   }
   const terminal=source.at(-1);
+  const exploration=terminal?.exploration;
+  if(exploration?.primary && Array.isArray(exploration.attempts)){
+    const lines=[];
+    const comment=value=>'-- '+String(value).slice(0,1024).replace(/[\r\n\u2028\u2029]/g,' ');
+    for(const [id,run] of [exploration.primary,...exploration.attempts.slice(0,7)].entries()){
+      if(!run?.profile)continue;
+      lines.push(comment('Run '+(id+1)+' · seed '+run.seed+' · argument '+(run.arg??'none')+' · '+JSON.stringify(run.profile)));
+      if(Array.isArray(run.conditions))for(const c of run.conditions.slice(0,32))
+        if(typeof c?.predicate==='string' && typeof c.result==='boolean')
+          lines.push(comment(c.predicate+' → '+c.result));
+      const outputs=id===0?source.filter(r=>r.event==='output').map(r=>r.code):
+        Array.isArray(exploration.added)?exploration.added.find(f=>f?.trial===id)?.observations?.outputs:null;
+      if(Array.isArray(outputs))for(const value of outputs.slice(0,16))lines.push(comment(value));
+      else if(run.reason)lines.push(comment(run.reason));
+    }
+    if(lines.length)blocks.push({row:terminal,text:lines.join('\n')});
+  }
   if(Array.isArray(terminal?.requested_urls)){
     const urls=terminal.requested_urls.slice(0,64).filter(u=>typeof u==='string' && u.length<=2048);
     const lines=urls.map(u=>'-- '+JSON.stringify(u).replace(/[\u2028\u2029]/g,' '));

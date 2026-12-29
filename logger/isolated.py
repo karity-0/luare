@@ -905,17 +905,72 @@ def observations(records, *, indexed=None):
     return summary,marks
 
 
-def explore(data):
+def profile_conditions(records):
+    """Only direct, complete reads compared with one literal are replayable."""
+    import re
+    by_seq={r.get('seq'):r for r in records if r.get('profile_field')}
+    profile=records[0].get('profile',{})
+    seen=set()
+    for row in records:
+        if row.get('event')!='condition' or type(row.get('result')) is not bool:continue
+        if any(row.get(k) for k in ('inputs_partial','expression_partial','key_dependency','numeric_for')):continue
+        ids=row.get('inputs',[])
+        if len(ids)!=1 or ids[0] not in by_seq:continue
+        read=by_seq[ids[0]]
+        field=read['profile_field']
+        path=row.get('input_expression','')
+        if (not path or field not in profile or read.get('thread')!=row.get('thread') or
+                read.get('code')!='do local _ = '+path+' end'):continue
+        operand,sep,actual=row.get('values','').partition(' = ')
+        if not sep or len(operand)>256 or actual!=json.dumps(profile[field]):continue
+        predicate=row.get('predicate','')
+        pair=re.fullmatch(r'(\S+) (==|~=|<=|>=|<|>) (\S+)',predicate)
+        if not pair:continue
+        left,operator,right=pair.groups()
+        if left==operand:literal=right
+        elif right==operand:
+            literal=left
+            operator={'<':'>','>':'<','<=':'>=','>=':'<=','==':'==','~=':'~='}[operator]
+        else:continue
+        if not re.fullmatch(r'-?[0-9]{1,16}|"[a-zA-Z0-9_-]{0,128}"',literal):continue
+        value=json.loads(literal)
+        if type(value)!=type(profile[field]):continue
+        key=field,operator,value,row['result']
+        if key in seen:continue
+        seen.add(key)
+        yield dict(field=field,operator=operator,constant=value,predicate=predicate,
+                   result=row['result'],line=row.get('line'),seq=row.get('seq'))
+        if len(seen)>=32:return
+
+
+def alternate_value(condition):
+    value=condition['constant']
+    op=condition['operator']
+    result=condition['result']
+    if op in ('==','~='):
+        if result==(op=='~='):return value
+        if isinstance(value,str):return 'Other' if value!='Other' else 'Player'
+        return 0 if value else 1
+    if type(value) is not int:return None
+    if op=='<':return value if result else value-1
+    if op=='<=':return value+1 if result else value
+    if op=='>':return value if result else value+1
+    if op=='>=':return value-1 if result else value
+
+
+def explore(data, *, profile=None):
     """Separate workers, one primary event stream, bounded coverage deltas."""
     deadline=time.monotonic()+23
     seed=int.from_bytes(os.urandom(6),'little')
-    rc,raw=capture(data,replay_seed=seed,deadline_cap=deadline,static_plan=True,local_source=True)
+    rc,raw=capture(data,replay_seed=seed,deadline_cap=deadline,static_plan=True,local_source=True,profile=profile)
     lines=raw.splitlines()
     if not lines:return rc,raw
     attempts=[]
     extra=[]
+    base_profile=json.loads(lines[0]).get('profile',{})
+    primary_run=dict(profile=base_profile,seed=seed,conditions=[])
     def finish(reason,covered=False):
-        metadata=dict(attempts=attempts,added=extra,stop=reason,static_sites_covered=covered)
+        metadata=dict(primary=primary_run,attempts=attempts,added=extra,stop=reason,static_sites_covered=covered)
         if len(raw)>10*MIB:
             out=with_header(raw,exploration_stop=reason)
         else:
@@ -935,6 +990,7 @@ def explore(data):
     def risky(records):
         return any(r['event'] in ('blocked','task_error','callback_error','limit') for r in records)
     records=list(map(json.loads,lines))
+    primary_run['conditions']=list(profile_conditions(records))
     if risky(records):return finish('primary blocked or callback failure')
     base_index=end.get('ir_index')
     bitmap=indexed_visits(base_index) if base_index else None
@@ -959,6 +1015,21 @@ def explore(data):
         for f in static.get('functions',[]) for op in f['ops'])
     planned=[]
     tried=set()
+    profiles=[]
+    queued={tuple(sorted(base_profile.items()))}
+    def schedule_profiles(conditions,current,arg,replay):
+        for c in conditions:
+            value=alternate_value(c)
+            if value is None:continue
+            candidate={**current,c['field']:value}
+            key=tuple(sorted(candidate.items()))
+            if key in queued:continue
+            try:profile_args(candidate)
+            except ValueError:continue
+            queued.add(key)
+            profiles.append((candidate,arg,replay))
+            if len(profiles)>=7:break
+    schedule_profiles(primary_run['conditions'],base_profile,None,seed)
     def schedule(records):
         # Try comparison constants and their neighbours, never evaluate text.
         if not vararg:return
@@ -986,13 +1057,18 @@ def explore(data):
         for i in range(1,8):planned.append((None,i if seed!=i else 8))
         if vararg:planned.insert(2,(None,9))
     size=0
-    while planned and len(attempts)<7 and time.monotonic()+0.2<deadline:
-        arg,replay=planned.pop(0)
-        tried.add(arg)
-        trial=dict(arg=arg,seed=replay,trial=len(attempts)+1,retained=False)
+    while (profiles or planned) and len(attempts)<7 and time.monotonic()+0.2<deadline:
+        if profiles:
+            current_profile,arg,replay=profiles.pop(0)
+        else:
+            current_profile=base_profile
+            arg,replay=planned.pop(0)
+            tried.add(arg)
+        trial=dict(arg=arg,seed=replay,trial=len(attempts)+1,retained=False,
+                   profile=current_profile,conditions=[])
         attempts.append(trial)
         try:
-            code,buf=capture(data,limit=2000000,replay_seed=replay,probe_arg=arg,local_source=True,
+            code,buf=capture(data,limit=2000000,replay_seed=replay,probe_arg=arg,local_source=True,profile=current_profile,
                              deadline_cap=min(deadline,time.monotonic()+2.5))
         except (ValueError,TimeoutError,subprocess.TimeoutExpired):
             trial.update(status='budget',reason='worker budget')
@@ -1007,6 +1083,7 @@ def explore(data):
             if code==3:break
             continue
         other=list(map(json.loads,buf.splitlines()))
+        if other:trial['conditions']=list(profile_conditions(other))
         if not other or other[-1].get('event')!='return' or risky(other):
             trial.update(status='skipped',reason='blocked or incomplete')
             continue
@@ -1034,6 +1111,7 @@ def explore(data):
             if shared:
                 fragment['index_coverage']={k:archive[k] for k in ('coverageBytes','visits')}
             else:fragment['ir_index']=archive
+        if current_profile!=base_profile:fragment['profile_trial']=True
         fragment.update(trial=len(attempts),observations=observed)
         cost=len(json.dumps(fragment))
         if size+cost>2*MIB:
@@ -1046,8 +1124,9 @@ def explore(data):
         if shared:bitmap|=current
         if shared or not (base_index or archive):seen.update(covered)
         edges.update(new)
+        schedule_profiles(trial['conditions'],current_profile,arg,replay)
         schedule(other)
-    stop=('inputs exhausted' if not planned else 'trial limit' if len(attempts)>=7 else 'deadline')
+    stop=('inputs exhausted' if not (planned or profiles) else 'trial limit' if len(attempts)>=7 else 'deadline')
     if attempts and attempts[-1]['reason'] in ('worker budget','retention limit'):stop=attempts[-1]['reason']
     if attempts and attempts[-1].get('exit')==3:stop='worker limit'
     return finish(stop,bool(not window and reachable_candidates and reachable_candidates<=seen))

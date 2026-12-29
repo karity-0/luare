@@ -13,6 +13,18 @@ const cond={event:'condition',seq:2,proto:1,pc:3,line:1,destination:4,fallthroug
 const summary={event:'branch_summary',seq:3,proto:1,pc:3,line:1,target:8,fallthrough:4,passes:2,jumps:1,unknown:1,pass_line:2};
 const end={event:'return',seq:4};
 const a=[start,cond,summary,end];
+const baseProfile={PlaceId:0}, trialProfile={PlaceId:920587237};
+const observed={predicate:"game.PlaceId == 920587237",result:false};
+const runs=inspect([{...start,profile:baseProfile},cond,summary,{...end,exploration:{
+  primary:{profile:baseProfile,conditions:[observed]},
+  attempts:[{profile:trialProfile,conditions:[{...observed,result:true}],retained:true}],
+  added:[{trial:1,observations:{outputs:['print("inside")']}}]}}],ctx);
+assert.equal(runs.settings.profile.PlaceId,0);
+assert.equal(runs.conditions[0].result,false);
+assert.equal(runs.related[0].profile.PlaceId,920587237);
+assert.equal(runs.related[0].conditions[0].result,true);
+assert.equal(runs.related[0].observations.outputs[0],'print("inside")');
+assert.equal(runs.outputs.length,0);
 const result=inspect(a,ctx);
 assert.equal(result.sites[0].total,4);
 assert.equal(result.sites[0].omitted,3);

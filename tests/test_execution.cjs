@@ -79,5 +79,14 @@ try{
   assert(!cleanRows(waits.slice(0,-1)).includes('for i'));
   const report=cleanRows([{event:'error',code:'-- failed',requested_urls:['https://example.invalid/a']}]);
   assert(report.includes('-- Requested URLs') && report.includes('https://example.invalid/a'));
+  const predicate="game.PlaceId == 920587237";
+  const explored=cleanRows([{event:'output',code:'print("outside")'},
+    {event:'return',code:'-- finished',exploration:{
+      primary:{seed:7,profile:{PlaceId:0},conditions:[{predicate,result:false}]},
+      attempts:[{seed:7,profile:{PlaceId:920587237},conditions:[{predicate,result:true}]}],
+      added:[{trial:1,observations:{outputs:['print("inside")']}}]}}]);
+  assert.match(explored,/Run 1.*"PlaceId":0.*\n-- game.PlaceId == 920587237 → false\n-- print\("outside"\)/);
+  assert.match(explored,/Run 2.*"PlaceId":920587237.*\n-- game.PlaceId == 920587237 → true\n-- print\("inside"\)/);
+  assert(!explored.split('\n').includes('print("inside")'));
   console.log('Execution views passed');
 }finally{fs.rmSync(dir,{recursive:true,force:true});}

@@ -3154,6 +3154,17 @@ int readField(lua_State* L) {
                 (isClass(cls,"ValueBase") && (field=="Value" || field=="MinValue" || field=="MaxValue"));
         }
         string meta=known?",\"cached_value\":true":numeric?scalarMeta(L):"";
+        // Tag actual receivers, not identifiers that happen to look like
+        // profile fields. The supervisor follows the condition's read IDs.
+        if(lua_type(L,2)==LUA_TSTRING && s.tree.count(id)){
+            auto field=bytes(L,2);
+            if(s.classes.at(id)=="DataModel" && (field=="PlaceId" || field=="GameId" || field=="JobId"))
+                meta+=R"(,"profile_field":)"+quote(field,true);
+            if(id==s.localPlayerId){
+                if(field=="Name" || field=="DisplayName")meta+=R"(,"profile_field":"PlayerName")";
+                if(field=="UserId" || field=="userId")meta+=R"(,"profile_field":"UserId")";
+            }
+        }
         if(modeled)meta+=R"(,"modeled":true)";
         emit(L,"read","do local _ = "+path+" end",-1,meta);
         rememberResult(L,path);
