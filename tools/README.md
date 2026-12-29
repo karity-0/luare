@@ -37,3 +37,44 @@ The other generators read saved Studio output from the corresponding [probes](st
 | `studio_editor_probe.luau` | `generate_editor.py LOG FILE` | Named file |
 | `studio_rig_probe.luau` | `generate_rigs.py LOG FILE` | Named file |
 | `reflection_dump.luau` | `generate_reflection.py LOG` | Standard output |
+
+## Measurement and recovery
+
+Run from the project root on Linux or WSL2 with the project virtual environment active, Node on PATH and both isolated workers built. Use separate output directories for each experiment. These commands consume repository fixtures and locally produced artifacts. Keep third-party scripts and recordings out of the experiment directories.
+
+### Runtime measurements
+
+```sh
+mkdir -p .build/comparison
+python -B tools/measure.py A .build/comparison/reg0.json --root /path/to/built-baseline
+python -B tools/measure.py B .build/comparison/reg1.json
+python -B tools/measure.py C .build/comparison/reg2.json --count 5
+```
+
+A and B use the legacy projection. Choose the baseline checkout explicitly with `--root`. C includes the analysis context and combined renderer. The Python driver verifies the workers and runs the language fixtures. It starts `measure.cjs` with Node garbage collection enabled. The first run warms up the process. Compare the fixture and worker fingerprints before reading timing, memory and round-trip results. Use `--dump DIRECTORY` for per-case artifacts.
+
+### Recovery experiments
+
+For a single checkout, use a fresh directory for the recordings.
+
+```sh
+out=.build/comparison/C
+python -B tools/recovery_capture.py "$out" --holdout
+node tools/recovery_eval.cjs "$PWD" "$out"
+python -B tools/recovery_replay.py "$out"
+```
+
+1. Capture writes case JSON and `timing.txt`. Omit `--holdout` for development cases only. Use `--root` to select a different built checkout.
+2. The Node evaluator loads the selected checkout's UI code and writes `projection.txt` from the recorded events.
+3. Replay compares candidate effects against the reference in the isolated worker and writes `replay.txt`. It accepts several recording directories.
+
+For a full comparison, repeat those steps for A and B with the corresponding trusted checkout paths, keeping the same corpus selection. Supply all three measurement JSON files above. Build the patched Lua 5.3 executable in `vendor/lua-5.3.6/src` before measuring components. This step runs the repository's fixed examples directly in that executable.
+
+```sh
+python -B tools/recovery_components.py .build/comparison/components.json
+python -B tools/recovery_score.py .build/comparison
+```
+
+Scoring reads A, B and C plus the component and regression files. Review `scores.json` and `comparison.md` alongside replay mismatches. Agreement only covers the tested inputs.
+
+For the [quality suite](../docs/recovery-quality.md), run `python -B tools/recovery_quality.py` with the native inspector also available. Add `--baseline` to compare against local Git commit `b7f79d2` and generate `.build/quality/cases.html`. The driver calls `recovery_quality.cjs` for each version. Use `--reuse` only for unchanged recordings.
