@@ -36,6 +36,15 @@ class LoggerTests(unittest.TestCase):
         rows=self.trace((ROOT / "camera_controls_test.luau").read_text(encoding="utf8"))
         self.assertIn('print("QA", "orbit ok")',rows)
 
+    def test_empty_sha1(self):
+        self.trace("""
+local e=game:GetService("EncodingService")
+local digest=e:ComputeStringHash("",Enum.HashAlgorithm.Sha1)
+local hex=digest:gsub(".",function(c) return string.format("%02x",string.byte(c)) end)
+assert(hex=="da39a3ee5e6b4b0d3255bfef95601890afd80709")
+assert(buffer.tostring(e:ComputeBufferHash(buffer.create(0),Enum.HashAlgorithm.Sha1))==digest)
+""")
+
     def test_content_digest(self):
         rows=self.trace((ROOT / "content_digest_test.luau").read_text(encoding="utf8"))
         self.assertIn('print("QA", "content ok")',rows)

@@ -5012,6 +5012,9 @@ int mainImpl(int argc, char** argv) {
 #else
     if(s.limit>50000000u)return 2;
 #endif
+#ifdef __linux__
+    contentDigest::prepare();
+#endif
 #ifdef _WIN32
     if (!installJobLimits()) return 3;
     const string hostInfo=R"(,"windows_job":{"processes":1,"commit_mib":256,"user_cpu_seconds":15})";
@@ -5019,7 +5022,6 @@ int mainImpl(int argc, char** argv) {
     // Cache the system time zone while /etc/localtime is still readable.
     // No guest input has been read. seccomp continues to deny file access.
     tzset();
-    contentDigest::prepare();
     if(string_view(argv[2])!="-" || !s.json || !prepareUnicode() || !isolateLogger(s.pooledRetry))return 125;
     const string hostInfo=R"(,"isolation":"linux-seccomp-v1","optimization":)"+std::to_string(optimization)+
         (s.pooledRetry?string(R"(,"pooled_retry":true)"):"")+
