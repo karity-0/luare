@@ -192,6 +192,15 @@ class TraceCodeTests(unittest.TestCase):
         self.assertEqual(worker.trace_code([dict(start, compact=True), stop]), stop["code"])
         self.assertEqual(worker.trace_code([dict(start, compact_retry={}), stop]), stop["code"])
 
+    def test_protected_error_lines(self):
+        rows=[dict(event="protected_error",thread=1,line=i,stack_id=i,
+                   code=f'-- protected error: "Workspace.Script:{i}: bad 22"') for i in range(1,47)]
+        rows.append(dict(event="return",code="-- finished"))
+        for renderer in (None,shutil.which("node")):
+            self.assertEqual(worker.trace_code(rows,renderer),rows[0]["code"]+"  × 46")
+        for mode in ("detailed","trace"):
+            self.assertEqual(worker.trace_code(rows,mode=mode).count("bad 22"),46)
+
     def test_terminal_and_empty(self):
         start = {"event": "start", "code": "-- Observed path"}
         done = {"event": "return", "code": "-- finished"}

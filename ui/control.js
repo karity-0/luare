@@ -57,6 +57,9 @@ function readableTrace(rows, ranges, source=rows, nested=false){
   const rename=text=>!aliases.size?text:text.replace(/"(?:\\.|[^"\\])*(?:"|$)|--.*|[A-Za-z_]\w*/g,
     (id,pos)=>aliases.has(id) && !/[.:]/.test(text[pos-1]||'')?aliases.get(id):id);
   const safe=r=>r && !r.external && !r.stack_omitted && r.code.length<=1024 && !/[\r\n\u2028\u2029]/.test(r.code);
+  // Only the location prefix varies. Numbers in the message are significant.
+  const errorKey=r=>r.event==='protected_error' && r.code.startsWith('-- protected error: ') &&
+    r.code.replace(/^(-- protected error: "[^":\r\n]+:)\d+:/,'$1*:');
   const adjacent=(a,b)=>safe(a)&&safe(b)&&a.thread===b.thread;
   for(let i=0;i<rows.length;){
     const first=rows[i], next=rows[i+1];
@@ -107,6 +110,10 @@ function readableTrace(rows, ranges, source=rows, nested=false){
           end=j-1;
           text='task.wait()  -- '+((j-i)/2)+' recorded waits on thread '+first.thread;
         }
+      }else if(errorKey(first)){
+        const key=errorKey(first);
+        while(adjacent(first,rows[end+1]) && errorKey(rows[end+1])===key)++end;
+        if(end>i)text+='  × '+(end-i+1);
       }else if(['coroutine_resume','protected_error','task_resume'].includes(first.event) &&
                text.startsWith('-- ') && first.line===next.line){
         while(adjacent(first,rows[end+1]) && rows[end+1].line===first.line &&

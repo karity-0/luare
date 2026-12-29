@@ -51,5 +51,18 @@ try{
   assert(meta.includes('print(42)'));
   const long=code(capture('local n=0 for i=1,12000 do n+=i end local p=table.pack(print(n)) assert(p.n==0)'));
   assert(long.includes('sampled')&&long.includes('table.pack(print('));
+  const {readableTrace}=require('../ui/control.js');
+  const errors=capture(Array.from({length:46},()=> 'pcall(function() error("bad 22") end)').join('\n'));
+  const raw=JSON.stringify(errors), protectedRows=errors.filter(r=>r.event==='protected_error');
+  assert.equal(protectedRows.length,46);
+  const ranges=new WeakMap(), folded=readableTrace(protectedRows,ranges,errors);
+  assert.equal(folded.length,1);
+  assert.match(folded[0].text,/bad 22"  × 46$/);
+  assert.equal(ranges.get(folded[0].row).last,protectedRows.at(-1));
+  assert.equal(JSON.stringify(errors),raw);
+  const first=protectedRows[0];
+  for(const other of [{thread:2},{code:first.code.replace('22','23')},{code:first.code.replace('Workspace','Other')}]){
+    assert.equal(readableTrace([first,{...first,...other}],new WeakMap()).length,2);
+  }
   console.log('Execution views passed');
 }finally{fs.rmSync(dir,{recursive:true,force:true});}

@@ -1,5 +1,6 @@
 """One luaRE job. Called with -I -B in a disposable working directory."""
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -163,11 +164,29 @@ def clean_rows(events):
     return [r for r in rows if r["event"]!="ui_choices"] + [r for r in rows if r["event"]=="ui_choices"]
 
 
+def protected_key(row):
+    code=row["code"]
+    if (row["event"]=="protected_error" and code.startswith("-- protected error: ")
+            and not row.get("external") and not row.get("stack_omitted")
+            and len(code)<=1024 and not re.search(r"[\r\n\u2028\u2029]",code)):
+        return re.sub(r'^(-- protected error: "[^":\r\n]+:)[0-9]+:',r'\1*:',code)
+
+
 def plain_clean(rows):
     # Preserve a compact fallback even when Node is unavailable.
     i = 0
     while i < len(rows):
         row = rows[i]
+        key=protected_key(row)
+        if key and row["show"]:
+            j=i+1
+            while (j<len(rows) and rows[j]["show"] and rows[j].get("thread")==row.get("thread")
+                   and protected_key(rows[j])==key):
+                j+=1
+            if j-i>1:
+                yield row["code"]+f"  × {j-i}"
+                i=j
+                continue
         if row["show"]:
             yield row["code"]
         if (row["event"] == "read" and i+2 < len(rows) and rows[i+1]["event"] == "task_wait"
