@@ -42,6 +42,9 @@ try{
   assert(arithmetic.includes('return v'));
   const loop=code(capture('local s=0 for i=1,3 do s+=i end print(s)'));
   assert(loop.includes('next index')&&loop.includes('false'));
+  const failure=capture('error("bad")',1);
+  assert(failure.at(-1).code.includes('Workspace.Script:1: bad'));
+  assert.equal(failure[0].script_path,'Workspace.Script');
   const err=code(capture('local function f() return {} end return f()(...)',1));
   assert(err.includes('return table (no metatable)')&&err.includes('call table (no metatable)'));
   const meta=code(capture('local t=setmetatable({},{__call=function()return 42 end}) print(t())'));

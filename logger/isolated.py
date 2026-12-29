@@ -9,6 +9,9 @@ MAX=10*MIB
 # for the compact pass on compute-heavy Clean requests.
 CLEAN_INITIAL_STEPS=8_000_000
 READY=b'luaRE-isolated-v2\n'
+# Set once by the single-request CLI after worker verification. Every retry
+# must use the same chunk label, including compact and button traces.
+_script_path=None
 
 
 def await_isolation(selector, child, deadline):
@@ -28,12 +31,19 @@ def await_isolation(selector, child, deadline):
     return True
 
 
-def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None):
+def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None, script_path=None):
     if binary not in ('logger-linux','logger53-linux'):
         raise ValueError('Unknown isolated worker')
     if len(data)>MAX:
         raise ValueError('input limit')
     args=[ROOT/'.build'/binary,'trace','-','--json','--summary','--limit',str(limit)]
+    if script_path is None:script_path=_script_path
+    if script_path is not None:
+        if (binary!='logger-linux' or not isinstance(script_path,str) or not script_path
+            or len(script_path.encode())>128 or script_path.count('.')>15 or '' in script_path.split('.')
+            or any(c in ':/\\' or ord(c)<32 or ord(c)==127 for c in script_path)):
+            raise ValueError('Invalid Luau script path')
+        args.extend(('--script-path',script_path))
     if ui_choice is not None:
         if not local_source or type(ui_choice) is not int or not 0<ui_choice<2**31:
             raise ValueError('invalid UI signal')
@@ -960,6 +970,10 @@ if __name__=='__main__':
             sys.exit('Invalid Luau replay seed')
         seed=int(value[0])
     verify(binary)
+    if '--script-path' in sys.argv[2:]:
+        values=sys.argv[sys.argv.index('--script-path',2)+1:][:1]
+        if len(values)!=1 or sys.argv.count('--script-path')!=1:sys.exit('Invalid Luau script path')
+        _script_path=values[0]
     if sys.argv[1]=='--stdin':
         data=sys.stdin.buffer.read(MAX+1)
         if '--explore' in sys.argv:

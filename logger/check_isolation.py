@@ -1505,11 +1505,17 @@ assert(not pcall(make,1,2,3,4))"""
             self.assertEqual(len(warnings),6)
             self.assertIn("FrictionWeight value of 200",warnings[3]["code"])
 
+    def test_custom_script_path(self):
+        rc,out=isolated.capture(b'''assert(debug.info(1,"s")=="Workspace.Tests.Main")
+assert(debug.traceback():find("Workspace.Tests.Main:2",1,true))
+assert(script:GetFullName()=="Workspace.Tests.Main")''',script_path="Workspace.Tests.Main")
+        self.assertEqual(rc,0,out[-600:])
+
     def test_script_identity(self):
         src=b"""local function origin() return debug.info(1,"s") end
 assert(typeof(script)=="Instance" and script.ClassName=="Script")
 assert(script:IsA("BaseScript") and script:isA("LuaSourceContainer"))
-assert(script:GetFullName()==origin() and script.Name==origin())
+assert(script:GetFullName()==origin() and origin()=="Workspace.Script" and script.Name=="Script")
 local initial=origin()
 local folder=Instance.new("Folder")
 assert(not pcall(function()folder.name="Group" end))

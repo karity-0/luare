@@ -196,7 +196,7 @@ def identify(row, source, runtime, mode, started):
                run_id=uuid.uuid4().hex,elapsed_ms=round((time.monotonic()-started)*1000,2))
 
 
-def collect(source: bytes, action: str, *, summary: bool = False, cancel=None) -> dict:
+def collect(source: bytes, action: str, *, summary: bool = False, cancel=None, script_path=None) -> dict:
     if action not in ("check", "trace"):
         raise ValueError("Unknown Luau action")
     if len(source) > MAX_SOURCE:
@@ -212,6 +212,8 @@ def collect(source: bytes, action: str, *, summary: bool = False, cancel=None) -
         args = [str(binary), action, target.name, "--json"]
         if os.name=="nt":
             args.append("--job-limits")
+        if script_path is not None:
+            args.extend(("--script-path",script_path))
         if action == "trace":
             args.append("--summary" if summary else "--flow")
             if summary:
@@ -226,7 +228,7 @@ def collect(source: bytes, action: str, *, summary: bool = False, cancel=None) -
     return result
 
 
-def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False, clean=False) -> dict:
+def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False, clean=False, script_path=None) -> dict:
     """Only the WSL supervisor receives the snapshot. No native fallback."""
     if runtime not in ('isolated-luau','isolated-53') or len(source)>MAX_SOURCE:
         raise ValueError("Invalid isolated trace request")
@@ -244,6 +246,9 @@ def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False,
         args.append('--explore')
     elif clean and runtime=='isolated-luau':
         args.append('--clean')
+    if script_path is not None:
+        if runtime!='isolated-luau':raise ValueError("Script paths require Luau")
+        args.extend(('--script-path',script_path))
     if runtime=='isolated-53':
         args.append('--lua53')
     with tempfile.TemporaryDirectory(prefix="luare-isolated-") as directory, tempfile.TemporaryFile() as pipe:

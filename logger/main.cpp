@@ -1474,6 +1474,7 @@ struct Session {
     int callbackDepth=0, fires=0;
     int localPlayerId=0, mouseRef=0;
     int entryScript=0;
+    string scriptPath="Workspace.Script";
     size_t initialHeap=0;
     std::unordered_set<int> cageInputs;
     double nextAvatarValidation=0;
@@ -4646,7 +4647,39 @@ void prepareTime(lua_State* L){
 #endif
 // Stable source label for the in-memory entry chunk. Changing Instance.Name
 // or Parent later must not rewrite the source of existing closures.
-constexpr char entryChunk[] = "=input";
+void placeScript(lua_State* L,Session& s){
+    lua_getglobal(L,"game");
+    auto path=string_view(s.scriptPath);
+    bool first=true;
+    while(path.find('.')!=string_view::npos){
+        auto end=path.find('.');
+        string part(path.substr(0,end));
+        path.remove_prefix(end+1);
+        int parent=lua_gettop(L);
+        if(first && s.services.count(part))lua_getref(L,s.services.at(part));
+        else if(first && (part=="ServerScriptService" || part=="ReplicatedStorage" || part=="StarterGui")){
+            makeObject(L,"game."+part);
+            initializeService(L,part,parent);
+        }else{
+            makeObject(L,"script.Parent");
+            instance(L,object(L,-1),"Folder",parent);
+            auto folder=object(L,-1);
+            s.tree.at(folder->id).name=part;
+            lua_pushstring(L,part.c_str());property(L,folder,"Name",-1);lua_pop(L,1);
+        }
+        lua_remove(L,parent);
+        first=false;
+    }
+    lua_getglobal(L,"script");
+    auto entry=object(L,-1);
+    s.tree.at(entry->id).name=string(path);
+    lua_pushlstring(L,path.data(),path.size());property(L,entry,"Name",-1);lua_pop(L,1);
+    if(!first){
+        attach(L,entry->id,object(L,-2)->id);
+        property(L,entry,"Parent",-2);
+    }
+    lua_pop(L,2);
+}
 void prepare(lua_State* L, Session& s) {
     FFlag::DebugLuauBufferVectorLibrary.value=true;
     FFlag::LuauCoroutineFinally.value=true;
@@ -4737,10 +4770,6 @@ void prepare(lua_State* L, Session& s) {
             instance(L,entry,"Script");
             s.entryScript=entry->id;
             localInstance(L,entry);
-            s.tree.at(entry->id).name=entryChunk+1;
-            lua_pushstring(L,entryChunk+1);
-            property(L,entry,"Name",-1);
-            lua_pop(L,1);
         }
         if (name=="workspace") {
             lua_getglobal(L,"game");
@@ -4809,6 +4838,7 @@ void prepare(lua_State* L, Session& s) {
         lua_pop(L,1);
     }
     lua_pop(L,1);
+    placeScript(L,s);
     prepareQueryValues(L);
     localEndpoints::prepare(L);
     offlineSettings::prepare(L);
@@ -4950,7 +4980,7 @@ void prepare(lua_State* L, Session& s) {
 int mainImpl(int argc, char** argv) {
     Session s;
     if (argc < 3 || (string_view(argv[1]) != "inspect" && string_view(argv[1]) != "trace" && string_view(argv[1]) != "check")) {
-        std::cerr << "Usage: karity-logger inspect|check|trace FILE [--json] [--flow|--summary] [--external NAME] [--infer-members] [--deferred-signals] [--client-startup] [--view-at frame,w,h,x,y,top,bottom,nearMM] [--limit N]\n";
+        std::cerr << "Usage: karity-logger inspect|check|trace FILE [--json] [--flow|--summary] [--external NAME] [--infer-members] [--deferred-signals] [--client-startup] [--script-path PATH] [--view-at frame,w,h,x,y,top,bottom,nearMM] [--limit N]\n";
         return 2;
     }
     bool check = string_view(argv[1]) == "check";
@@ -4963,6 +4993,14 @@ int mainImpl(int argc, char** argv) {
         // Explicit capability check for launchers requiring this build.
         if (arg == "--job-limits") continue;
 #endif
+        if(arg=="--script-path" && i+1<argc){
+            s.scriptPath=argv[++i];
+            const auto& p=s.scriptPath;
+            if(p.empty() || p.size()>128 || p.front()=='.' || p.back()=='.' || p.find("..")!=string::npos ||
+               std::count(p.begin(),p.end(),'.')>15 || p.find_first_of(":/\\")!=string::npos ||
+               std::any_of(p.begin(),p.end(),[](unsigned char c){return c<32 || c==127;}))return 2;
+            continue;
+        }
         if(arg=="--static-plan"){plan=true;continue;}
 #ifdef LOGGER_ISOLATED
         if(arg=="--ui-choice" && i+1<argc){
@@ -5114,7 +5152,7 @@ int mainImpl(int argc, char** argv) {
     // Keep the VM owner idle. Script entry points are resumable threads.
     L=lua_newthread(root);
     s.initialHeap=s.heap;
-    int status = luau_load(L, entryChunk, code.data(), code.size(), 0);
+    int status = luau_load(L, ("="+s.scriptPath).c_str(), code.data(), code.size(), 0);
     const bool loadFailed = status != 0;
 #ifdef LOGGER_ISOLATED
     string().swap(code);
@@ -5148,7 +5186,7 @@ int mainImpl(int argc, char** argv) {
         lua_callbacks(L)->debugprotectederror = protectedError;
         lua_singlestep(L, 1);
         emit(L, "start", "-- Observed path. External calls are simulated. Opaque handles are placeholders.",-1,
-             hostInfo+(s.clientStartup?",\"client_startup\":true":"")+",\"replay_seed\":"+std::to_string(s.replaySeed));
+             hostInfo+",\"script_path\":"+quote(s.scriptPath,true)+(s.clientStartup?",\"client_startup\":true":"")+",\"replay_seed\":"+std::to_string(s.replaySeed));
         if(!probe.empty()){
             if(probe=="true"||probe=="false")lua_pushboolean(L,probe=="true");
             else lua_pushinteger(L,std::atoi(probe.c_str()));

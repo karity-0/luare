@@ -983,11 +983,19 @@ assert(not pcall(make,1,2,3,4))""")
         self.assertIn("Density value of -10",warnings[0]["code"])
         self.assertIn("AcousticAbsorption value of 2",warnings[-1]["code"])
 
+    def test_custom_script_path(self):
+        self.trace("""
+assert(script:GetFullName()=="Workspace.My Folder.Test" and script.Name=="Test")
+local ok,err=pcall(function() error("bad") end)
+assert(not ok and err=="Workspace.My Folder.Test:3: bad",err)
+""","--script-path","Workspace.My Folder.Test")
+        self.assertEqual(self.rows[0]["script_path"],"Workspace.My Folder.Test")
+
     def test_script_identity(self):
         self.trace("""assert(debug==nil)
 assert(typeof(script)=="Instance" and script.ClassName=="Script")
 assert(script:IsA("BaseScript") and script:isA("LuaSourceContainer"))
-assert(script:GetFullName()=="input" and script.Name=="input")
+assert(script:GetFullName()=="Workspace.Script" and script.Name=="Script" and script.Parent==workspace)
 local folder=Instance.new("Folder")
 assert(not pcall(function()folder.name="Group" end))
 assert(not pcall(function()script.parent=folder end))
@@ -2144,7 +2152,7 @@ return "root" """)
         self.assertEqual(self.trace("error('should not run')", mode="check"), ["-- compile OK"])
         for mode in ("check", "trace"):
             error = self.trace("local =", mode=mode, status=1)
-            self.assertIn("input:1:", error[0])
+            self.assertIn("Workspace.Script:1:", error[0])
 
     def test_demo(self):
         text = self.trace((ROOT / "examples/demo.luau").read_text())
