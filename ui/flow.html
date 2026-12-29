@@ -1,0 +1,58 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>__TITLE__</title>
+<style>
+@STYLE@</style></head>
+<body>
+<header id="bar"><span id="brand">luaRE</span><nav id="tabs" aria-label="Views">
+<button class="tab" data-view="source" aria-selected="true">Source</button>
+<button class="tab" data-view="flow" aria-selected="false">Execution Flow</button>
+<button class="tab" data-view="graph" aria-selected="false">Graph</button>
+<button class="tab" data-view="analysis" aria-selected="false">Analysis</button>
+<button class="tab" data-view="patch" aria-selected="false">Patch</button>
+<button class="tab" data-view="debug" aria-selected="false">Debug Trace</button>
+<button class="tab" id="logger-tab" data-view="logger" aria-selected="false">Logger</button>
+<button class="tab" id="plugins-tab" data-view="plugins" aria-selected="false" hidden>Plugins</button>
+</nav><span id="hint">click anchors to jump · Backspace / Alt+Left to return</span></header>
+<main>
+<div id="source-view" class="view code-view active">__SOURCE_ROWS__</div>
+<div id="flow-view" class="view code-view">__FLOW_ROWS__</div>
+<div id="graph-view" class="view">
+  <div id="graph-tools"><select id="scope-select" title="Graph scope"></select>
+    <button id="graph-prev" title="Previous node range">‹</button><span id="graph-page">1 / 1</span><button id="graph-next" title="Next node range">›</button>
+    <button id="zoom-out" title="Zoom out">−</button><button id="zoom-in" title="Zoom in">+</button>
+    <button id="fit-graph" title="Fit graph">Fit</button><button id="reset-graph" title="Reset node layout">Reset</button>
+    <span id="graph-status"></span></div>
+  <div id="graph-world"><svg id="graph-edges"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10z" fill="#607186"/></marker></defs></svg><div id="graph-nodes"></div></div>
+</div>
+<div id="analysis-view" class="view"><div id="analysis-shell">
+  <aside id="analysis-sidebar"><input id="analysis-search" type="search" placeholder="Search symbols / strings">
+    <div id="analysis-types"><button class="analysis-type active" data-analysis-type="symbols">Symbols</button><button class="analysis-type" data-analysis-type="strings">Strings</button></div>
+    <div id="analysis-list"></div><div id="project-tools"><button id="project-export">Export Project</button><button id="project-import-button">Import</button><input id="project-import" type="file" accept="application/json"></div></aside>
+    <section id="analysis-detail"><div class="debug-empty">Select a symbol or string to inspect cross-references.</div></section>
+</div></div>
+<div id="patch-view" class="view"><div id="patch-shell">
+  <div id="patch-tools"><button id="patch-save">Save .patched.lua</button><button id="patch-reset">Reset Draft</button><button id="patch-copy">Copy</button><span id="patch-note">Browser-only draft · current debug process is unchanged</span><span id="patch-status">Unmodified</span></div>
+  <div id="patch-editors"><section class="patch-pane"><div class="patch-heading">Original</div><textarea id="patch-original" class="patch-editor" readonly spellcheck="false"></textarea></section><section class="patch-pane"><div class="patch-heading">Patched Draft</div><textarea id="patch-draft" class="patch-editor" spellcheck="false"></textarea></section></div>
+</div></div>
+<div id="debug-view" class="view"><div id="debug-shell">
+  <div id="debug-tools"><button id="trace-first" title="First event">|‹</button><button id="trace-prev" title="Previous event">‹</button>
+    <span id="trace-position">0 / 0</span><button id="trace-next" title="Next event">›</button><button id="trace-last" title="Last event">›|</button>
+    <button id="trace-source" title="Show selected event in Source">Source</button>
+    <span class="live-separator live-only" hidden></span><button class="live-only" id="live-restart" title="Restart target (F2)" hidden>Restart F2</button><button class="live-only" id="live-step" title="Step Into (F7)" hidden>Step F7</button><button class="live-only" id="live-over" title="Step Over (F8)" hidden>Over F8</button>
+    <button class="live-only" id="live-out" title="Step Out (Shift+F11)" hidden>Out</button><button class="live-only" id="live-runto" title="Run to selected source line (F4)" hidden>Run to Cursor F4</button><button class="live-only" id="live-continue" title="Continue (F5)" hidden>Continue F5</button>
+    <input class="live-only" id="live-break-line" hidden type="number" min="1" placeholder="line"><button class="live-only" id="live-break" hidden>Break</button><span class="live-only" id="live-status" hidden></span>
+    <input class="live-only" id="live-input" hidden type="text" placeholder="program input"><button class="live-only" id="live-input-send" hidden>Send Input</button>
+    <span id="trace-summary"></span></div>
+  <div id="debug-content"><div id="debug-source"></div><div id="trace-events"></div><div id="debug-inspector"></div></div>
+</div></div>
+<div id="logger-view" class="view"><div id="logger-shell">
+  <div id="logger-tools"><select id="logger-runtime" aria-label="Logger runtime"><option value="isolated-luau">Isolated · Luau</option><option value="isolated-53">Isolated · Lua 5.3</option><option value="lua53">Trusted · Lua 5.3</option><option value="luau">Trusted · Luau</option></select><select id="logger-mode" aria-label="Lua 5.3 logging mode"><option value="native">Environment Logger</option><option value="behavior">Symbolic globals</option><option value="decoded">Loaded source (load)</option><optgroup label="VM diagnostics · slower"><option value="semantic">Semantic VM</option><option value="devirtualized">Devirtualized VM</option><option value="raw">Raw VM instructions</option></optgroup></select><button id="logger-run">Run Logger</button><button id="logger-stop" disabled>Stop</button><span id="logger-status">Idle</span><span id="logger-sandbox"></span></div>
+  <div id="logger-content"><textarea id="logger-reconstructed" readonly spellcheck="false" placeholder="Runtime-reconstructed pseudo source appears here."></textarea><div id="logger-side"></div></div>
+</div></div>
+<div id="plugins-view" class="view"><div id="plugins-shell">
+  <aside id="plugin-list"></aside>
+  <section id="plugin-workspace"><div id="plugin-heading">Plugins</div><div id="plugin-controls"><span>Select a plugin.</span></div><div id="plugin-views"></div><textarea id="plugin-output" readonly spellcheck="false" placeholder="Plugin output appears here."></textarea></section>
+</div></div>
+</main>
+<script>
+@SCRIPT@</script></body></html>
