@@ -82,7 +82,7 @@ Short results appear in a channel code block. Long results and code containing M
 
 - Use UTF-8 source up to 10 MiB. Reports are limited to 16 MiB and 20,000 events.
 - Isolated Luau can compile local `loadstring` text. Simulated button inputs appear in separate sections. See [reading a trace](../docs/traces.md).
-- The bot processes one request at a time. Timeouts are 30 seconds for analysis, 50 seconds for Lua 5.3 and 75 seconds for Luau including input replays.
+- The bot processes one request at a time with three waiting slots. Each user can have one outstanding request and must wait five seconds after completion. An empty LUARE_USER_IDS triggers a startup warning. Timeouts are 30 seconds for analysis, 50 seconds for Lua 5.3 and 75 seconds for Luau including input replays.
 - Share reports only in channels where everyone may see the source and captured values.
 
 ## Runtime and updates

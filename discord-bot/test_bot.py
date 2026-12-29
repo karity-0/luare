@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 from contextlib import nullcontext
 import discord
 from io import BytesIO
@@ -294,6 +295,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         mode = next(o for o in fields["trace"] if o["name"] == "mode")
         self.assertEqual([c["value"] for c in mode["choices"]], ["clean", "detailed", "trace"])
 
+    @patch("bot.monotonic", new=itertools.count(0, 6).__next__)
     async def test_modes(self):
         i = self.interaction
         i.user.id = 43
@@ -320,8 +322,47 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 bot.Settings.read()
 
+    async def test_queue_and_cooldown(self):
+        group = self.commands
+        started, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def read(action, file, code):
+            calls.append(code)
+            started.set()
+            await release.wait()
+            return "input.lua", b"return 1"
+
+        async def submit(uid):
+            send = AsyncMock()
+            await group.deliver(send, "files", MIB, "flow", None, uid, user_id=uid)
+            return send.await_args.kwargs["content"]
+
+        with patch("bot.read_input", read), patch("bot.run_job", return_value=Result("ok", {})):
+            first = asyncio.create_task(submit(1))
+            await asyncio.wait_for(started.wait(), 2)
+            waiting = [asyncio.create_task(submit(i)) for i in range(2, 5)]
+            await asyncio.sleep(0)
+            try:
+                self.assertIn("대기열", await submit(5))
+                self.assertIn("이미", await submit(1))
+                self.assertEqual(calls, [1])
+            finally:
+                release.set()
+                await asyncio.gather(first, *waiting)
+            self.assertEqual(calls, [1, 2, 3, 4])
+            self.assertIn("초", await submit(1))
+            with patch("bot.monotonic", return_value=group.cooldown[1]):
+                self.assertEqual(await submit(1), "ok")
+            self.assertFalse(group.busy)
+
+    async def test_empty_allowlist_warning(self):
+        with self.assertLogs("luare.bot", level="WARNING") as log:
+            bot.Client(bot.Settings(123, frozenset(), frozenset()))
+        self.assertIn("LUARE_USER_IDS", str(log.output))
+
     async def test_ping_while_busy(self):
-        self.commands.busy = True
+        self.commands.pending.update(range(4))
         self.interaction.client = SimpleNamespace(latency=0.042)
         await self.commands.ping.callback(self.commands, self.interaction)
         self.interaction.response.send_message.assert_awaited_once_with("Pong! · 42 ms", ephemeral=False)
@@ -354,6 +395,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(i.edit_original_response.await_args.kwargs["content"], "```lua\nok\n```")
         self.assertFalse(self.commands.busy)
 
+    @patch("bot.monotonic", new=itertools.count(0, 6).__next__)
     async def test_trace_inline_or_single_attachment(self):
         i = self.interaction
         i.user.id = 43
@@ -386,6 +428,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([f.filename for f in reply["attachments"]], list(files))
             self.assertNotIn("embed", reply)
 
+    @patch("bot.monotonic", new=itertools.count(0, 6).__next__)
     async def test_options(self):
         i = self.interaction
         for value, flags in [("", {}), ("rename", {"rename": True}),
@@ -402,6 +445,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await bot.suggest_options(i, "")), 7)
         self.assertEqual((await bot.suggest_options(i, "rename c"))[0].value, "rename cff")
 
+    @patch("bot.monotonic", new=itertools.count(0, 6).__next__)
     async def test_check(self):
         i = self.interaction
         for result, expected in [(Result("ok", {}), "ok"),
@@ -419,6 +463,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 id=77, typing=nullcontext, fetch_message=AsyncMock()), reply=AsyncMock(),
             reference=None, type=discord.MessageType.default)
 
+    @patch("bot.monotonic", new=itertools.count(0, 6).__next__)
     async def test_mentioned_block_and_reply(self):
         client = bot.Client(self.settings)
         client._connection.user = SimpleNamespace(id=100)
@@ -440,6 +485,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 await client.on_message(self.message(f"<@100> {name}\n```lua\nreturn 1\n```"))
                 self.assertEqual(job.call_args.kwargs["mode"], mode)
 
+    @patch("bot.monotonic", new=itertools.count(0, 6).__next__)
     async def test_context_menu_and_access(self):
         client = bot.Client(self.settings)
         client._connection.user = SimpleNamespace(id=100)
@@ -477,10 +523,10 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_busy_and_invalid_input(self):
         i = self.interaction
         file = SimpleNamespace(filename="a.lua", size=10*MIB+1, read=AsyncMock())
-        self.commands.busy = True
+        self.commands.pending.update(range(4))
         await self.commands.analyze(i, "flow", file)
         i.response.defer.assert_not_awaited()
-        self.commands.busy = False
+        self.commands.pending.clear()
         await self.commands.analyze(i, "flow", file)
         file.read.assert_not_awaited()
         self.assertFalse(self.commands.busy)

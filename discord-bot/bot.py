@@ -5,6 +5,7 @@ from io import BytesIO
 from itertools import combinations
 import logging
 import math
+from time import monotonic
 import os
 from pathlib import Path
 import re
@@ -216,7 +217,23 @@ class LuaRE(app_commands.Group, name="luare", description="Lua와 Luau 소스 �
     def __init__(self, settings):
         super().__init__()
         self.settings = settings
-        self.busy = False
+        self.pending = set()
+        self.cooldown = {}
+        self.slot = asyncio.Lock()
+
+    @property
+    def busy(self):
+        return bool(self.pending)
+
+    def refusal(self, user):
+        now = monotonic()
+        self.cooldown = {uid: until for uid, until in self.cooldown.items() if until > now}
+        if user in self.pending:
+            return "이미 분석 중이거나 대기 중인 요청이 있습니다."
+        if user in self.cooldown:
+            return f"{math.ceil(self.cooldown[user] - now)}초 후 다시 시도하세요."
+        if len(self.pending) >= 4:
+            return "대기열이 가득 찼습니다. 잠시 후 다시 시도하세요."
 
     async def interaction_check(self, interaction):
         users = self.settings.users
@@ -229,26 +246,38 @@ class LuaRE(app_commands.Group, name="luare", description="Lua와 Luau 소스 �
         if action == "trace" and interaction.user.id not in self.settings.trace_users:
             await interaction.response.send_message("격리 실행 권한이 없습니다.", ephemeral=True)
             return
-        if self.busy:
-            await interaction.response.send_message("다른 분석이 진행 중입니다. 잠시 후 다시 시도하세요.", ephemeral=True)
+        user = interaction.user.id
+        reason = self.refusal(user)
+        if reason:
+            await interaction.response.send_message(reason, ephemeral=True)
             return
         await interaction.response.defer(ephemeral=False, thinking=True)
         await self.deliver(interaction.edit_original_response, "attachments", interaction.filesize_limit,
-                           action, file, code, **kwargs)
+                           action, file, code, user_id=user, **kwargs)
 
-    async def deliver(self, send, attachment_key, limit, action, file, code, **kwargs):
-        if self.busy:
-            await send(content="다른 분석이 진행 중입니다. 잠시 후 다시 시도하세요.")
+    async def deliver(self, send, attachment_key, limit, action, file, code, *, user_id, **kwargs):
+        # Recheck after defer. Reserve synchronously before yielding to another request.
+        reason = self.refusal(user_id)
+        if reason:
+            await send(content=reason)
             return
-        self.busy = True
+        self.pending.add(user_id)
         try:
-            filename, data = await read_input(action, file, code)
-            result = await asyncio.to_thread(run_job, action, filename, data, limit, **kwargs)
+            async with self.slot:
+                filename, data = await read_input(action, file, code)
+                task = asyncio.create_task(asyncio.to_thread(run_job, action, filename, data, limit, **kwargs))
+                try:
+                    result = await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # Cancelling the waiter cannot stop an already running thread.
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
         except RequestError as exc:
             await send(content=str(exc))
             return
         finally:
-            self.busy = False
+            self.pending.remove(user_id)
+            self.cooldown[user_id] = monotonic() + 5
         reply = result_reply(result)
         attachments = []
         if "content" not in reply or any(name.endswith(".zip") for name in result.files):
@@ -332,6 +361,8 @@ class LuaRE(app_commands.Group, name="luare", description="Lua와 Luau 소스 �
 
 class Client(discord.Client):
     def __init__(self, settings):
+        if not settings.users:
+            LOG.warning("LUARE_USER_IDS is empty. All members of the configured server can request analysis.")
         intents = discord.Intents.none()
         intents.guilds = intents.guild_messages = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
@@ -385,7 +416,7 @@ class Client(discord.Client):
             await message.reply(mention_author=False, **reply)
 
         async with message.channel.typing():
-            await self.commands.deliver(send, "files", message.guild.filesize_limit, action, file, code, **kwargs)
+            await self.commands.deliver(send, "files", message.guild.filesize_limit, action, file, code, user_id=message.author.id, **kwargs)
 
     async def setup_hook(self):
         await self.tree.sync(guild=self.server)
