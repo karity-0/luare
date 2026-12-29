@@ -60,11 +60,50 @@ function readableTrace(rows, ranges, source=rows, nested=false){
   // Only the location prefix varies. Numbers in the message are significant.
   const errorKey=r=>r.event==='protected_error' && r.code.startsWith('-- protected error: ') &&
     r.code.replace(/^(-- protected error: "[^":\r\n]+:)\d+:/,'$1*:');
+  // Keep hidden effects (for example a source load) as boundaries.
+  const group=new WeakMap();
+  let segment=0;
+  for(const r of source){
+    if(!['write','task_wait','task_resume','calculation','condition','condition_limit','step',
+         'branch_summary','line_summary','call_summary'].includes(r.event))++segment;
+    group.set(r,segment);
+  }
+  function repeatedWrites(i){
+    const first=rows[i], wait=first.event==='task_wait', width=wait?3:1;
+    if(!wait && first.event!=='write')return;
+    if(wait && !/^task\.wait\((?:\d+(?:\.\d+)?)?\)$/.test(first.code))return;
+    let count=0, target, start, last, step;
+    for(let j=i;j+width<=rows.length;j+=width){
+      const batch=rows.slice(j,j+width);
+      if(!batch.every((r,k)=>adjacent(first,r) && group.get(r)===group.get(first) &&
+          r.stack_id===rows[i+k].stack_id && r.line===rows[i+k].line && !r.timed_out && !r.action))break;
+      if(wait && (batch[0].event!=='task_wait' || batch[0].code!==first.code ||
+          batch[1].event!=='task_resume' || batch[1].code!=='-- thread '+first.thread+' resumed'))break;
+      const write=batch.at(-1);
+      const m=write.event==='write' && /^([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+) = (-?\d+(?:\.\d+)?)$/.exec(write.code);
+      if(!m || count && target!==m[1])break;
+      const n=Number(m[2]);
+      if(String(n)!==m[2] || Math.abs(n)>Number.MAX_SAFE_INTEGER)break;
+      if(!count){target=m[1];start=n;}
+      else if(count===1)step=n-start;
+      else if(n-last!==step || start+step*count!==n)break;
+      last=n;
+      ++count;
+    }
+    if(count<3)return;
+    const variable=target.startsWith('i.')?'index':'i';
+    const header=step?variable+' = '+start+', '+last+(step===1?'':', '+step):(target.startsWith('_.')?'index':'_')+' = 1, '+count;
+    const text='for '+header+' do  -- 관측한 반복을 요약함 × '+count+'\n'+
+      (wait?'    '+first.code+'\n':'')+'    '+target+' = '+(step?variable:start)+'\nend';
+    return {text,end:i+count*width-1};
+  }
   const adjacent=(a,b)=>safe(a)&&safe(b)&&a.thread===b.thread;
   for(let i=0;i<rows.length;){
     const first=rows[i], next=rows[i+1];
     let end=i,row=first,text=row.code;
-    if(adjacent(first,next)){
+    const loop=repeatedWrites(i);
+    if(loop){text=loop.text;end=loop.end;}
+    else if(adjacent(first,next)){
       const lookup=first.event==='read' && read.exec(first.code);
       const invoke=lookup && next.event==='call' && call.exec(next.code);
       const value=first.event==='call' && ctor.exec(first.code);

@@ -201,6 +201,22 @@ class TraceCodeTests(unittest.TestCase):
         for mode in ("detailed","trace"):
             self.assertEqual(worker.trace_code(rows,mode=mode).count("bad 22"),46)
 
+    def test_clean_repeated_writes(self):
+        def write(i):
+            return dict(event="write",thread=1,line=2,code=f"workspace.Gravity = {i}")
+        wait=[dict(event="task_wait",thread=1,code="task.wait()"),
+              dict(event="task_resume",thread=1,code="-- thread 1 resumed")]
+        done=dict(event="return",code="-- finished")
+        for renderer in (None,shutil.which("node")):
+            events=[write(i) for i in range(1,201)]+[done]
+            self.assertEqual(worker.trace_code(events,renderer),
+                "for i = 1, 200 do  -- 관측한 반복을 요약함 × 200\n    workspace.Gravity = i\nend")
+            events=[r for i in (1,1,1) for r in (*wait,write(i))]+[done]
+            self.assertEqual(worker.trace_code(events,renderer),
+                "for _ = 1, 3 do  -- 관측한 반복을 요약함 × 3\n    task.wait()\n    workspace.Gravity = 1\nend")
+            self.assertNotIn("for ",worker.trace_code([write(1),write(2),write(5),done],renderer))
+            self.assertNotIn("for ",worker.trace_code([write(1),write(2),dict(event="output",code="print()"),write(3),done],renderer))
+
     def test_terminal_and_empty(self):
         start = {"event": "start", "code": "-- Observed path"}
         done = {"event": "return", "code": "-- finished"}

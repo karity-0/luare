@@ -172,11 +172,52 @@ def protected_key(row):
         return re.sub(r'^(-- protected error: "[^":\r\n]+:)[0-9]+:',r'\1*:',code)
 
 
+def repeated_writes(rows,i):
+    first=rows[i]
+    wait=first["event"]=="task_wait"
+    width=3 if wait else 1
+    if not wait and first["event"]!="write":return
+    if wait and not re.fullmatch(r"task\.wait\((?:\d+(?:\.\d+)?)?\)",first["code"]):return
+    count=0
+    for j in range(i,len(rows)-width+1,width):
+        batch=rows[j:j+width]
+        if any(not r["show"] or r.get("external") or r.get("stack_omitted") or r.get("action")
+               or r.get("timed_out") or len(r["code"])>1024 or r.get("thread")!=first.get("thread")
+               or any(r.get(k)!=rows[i+n].get(k) for k in ("stack_id","line"))
+               for n,r in enumerate(batch)):break
+        if wait and (batch[0]["event"]!="task_wait" or batch[0]["code"]!=first["code"] or
+                     batch[1]["event"]!="task_resume" or batch[1]["code"]!=f"-- thread {first.get('thread')} resumed"):break
+        if batch[-1]["event"]!="write":break
+        m=re.fullmatch(r"([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+) = (-?\d+(?:\.\d+)?)",batch[-1]["code"],re.ASCII)
+        if not m or count and target!=m[1]:break
+        value=float(m[2])
+        if abs(value)>2**53-1:break
+        if value.is_integer():value=int(value)
+        if str(value)!=m[2]:break
+        if count==0:target,start=m[1],value
+        elif count==1:step=value-start
+        elif value-last!=step or start+step*count!=value:break
+        last=value
+        count+=1
+    if count<3:return
+    var="index" if target.startswith("i.") else "i"
+    counter="index" if target.startswith("_.") else "_"
+    header=f"{var} = {start}, {last}"+("" if step==1 else f", {step}") if step else f"{counter} = 1, {count}"
+    body=("    "+first["code"]+"\n" if wait else "")+f"    {target} = {var if step else start}"
+    return i+count*width,f"for {header} do  -- 관측한 반복을 요약함 × {count}\n{body}\nend"
+
+
 def plain_clean(rows):
+    rows=[r for r in rows if r["event"] not in DETAIL_EVENTS]
     # Preserve a compact fallback even when Node is unavailable.
     i = 0
     while i < len(rows):
         row = rows[i]
+        loop=repeated_writes(rows,i)
+        if loop:
+            i,text=loop
+            yield text
+            continue
         key=protected_key(row)
         if key and row["show"]:
             j=i+1
@@ -214,7 +255,8 @@ def trace_code(events, renderer=None, mode="clean"):
     if renderer:
         try:
             proc = subprocess.run(
-                [renderer, "--max-old-space-size=128", "-e", RENDER, str(ROOT / "ui" / script), mode],
+                # Avoid V8's JIT code reservation under the worker address-space limit.
+                [renderer, "--jitless", "--max-old-space-size=128", "-e", RENDER, str(ROOT / "ui" / script), mode],
                 input=json.dumps(rows, ensure_ascii=False).encode(), stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, timeout=4, check=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

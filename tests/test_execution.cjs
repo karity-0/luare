@@ -64,5 +64,18 @@ try{
   for(const other of [{thread:2},{code:first.code.replace('22','23')},{code:first.code.replace('Workspace','Other')}]){
     assert.equal(readableTrace([first,{...first,...other}],new WeakMap()).length,2);
   }
+  const cleanRows=rows=>readableTrace(rows,new WeakMap()).map(b=>b.text).join('\n');
+  const writes=capture('for i=1,200 do workspace.Gravity=i end').filter(r=>r.event==='write');
+  assert.equal(writes.length,200);
+  assert.equal(cleanRows(writes),'for i = 1, 200 do  -- 관측한 반복을 요약함 × 200\n    workspace.Gravity = i\nend');
+  const waits=capture('for i=6,2,-2 do task.wait() workspace.Gravity=i end')
+    .filter(r=>['task_wait','task_resume','write'].includes(r.event));
+  assert.equal(cleanRows(waits),'for i = 6, 2, -2 do  -- 관측한 반복을 요약함 × 3\n    task.wait()\n    workspace.Gravity = i\nend');
+  for(const patch of [{code:'workspace.Gravity = 7'},{thread:2},{event:'output'},{stack_id:99}]){
+    assert(!cleanRows([writes[0],{...writes[1],...patch},writes[2]]).includes('for i'));
+  }
+  const hidden=[writes[0],{event:'source_load',compiled:true,code:'-- loaded'},...writes.slice(1,3)];
+  assert.equal(readableTrace(writes.slice(0,3),new WeakMap(),hidden).length,3);
+  assert(!cleanRows(waits.slice(0,-1)).includes('for i'));
   console.log('Execution views passed');
 }finally{fs.rmSync(dir,{recursive:true,force:true});}
