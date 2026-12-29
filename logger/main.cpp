@@ -835,6 +835,31 @@ struct Grid {
     int count=0;
 };
 }
+struct EnvironmentProfile {
+    uint64_t placeId=0,gameId=0,userId=0;
+    string playerName="Player",jobId;
+    bool executor=false;
+
+    bool set(string_view key,string_view value){
+        if(key=="--executor"){
+            executor=value=="executor";
+            return executor || value=="plain";
+        }
+        if(key=="--player-name" || key=="--job-id"){
+            const bool player=key=="--player-name";
+            if(value.size()>(player?32:128) || (player && value.empty()))return false;
+            for(char c:value)
+                if(!(c>='a' && c<='z') && !(c>='A' && c<='Z') && !(c>='0' && c<='9') &&
+                   c!='_' && (player || c!='-'))return false;
+            (player?playerName:jobId)=value;
+            return true;
+        }
+        auto& id=key=="--place-id"?placeId:key=="--game-id"?gameId:userId;
+        auto result=std::from_chars(value.data(),value.data()+value.size(),id);
+        return result.ec==std::errc() && result.ptr==value.data()+value.size() && id<(1ULL<<53);
+    }
+};
+
 struct Session {
     struct Track {
         struct Point {float time;bool marker;string name,value;};
@@ -1474,6 +1499,7 @@ struct Session {
     int callbackDepth=0, fires=0;
     int localPlayerId=0, mouseRef=0;
     int entryScript=0;
+    EnvironmentProfile profile;
     string scriptPath="Workspace.Script";
     size_t initialHeap=0;
     std::unordered_set<int> cageInputs;
@@ -4827,12 +4853,12 @@ void prepare(lua_State* L, Session& s) {
         lua_pushstring(L,name.c_str());
         property(L,model,"Name",-1);
         lua_pop(L,1);
-        lua_pushinteger(L,0);
-        for(auto key:{"PlaceId","GameId","PlaceVersion"})property(L,model,key,-1);
-        lua_pop(L,1);
-        lua_pushliteral(L,"");
-        for(auto key:{"JobId","PrivateServerId"})property(L,model,key,-1);
-        lua_pop(L,1);
+        auto put=[&](const char* key){property(L,model,key,-1);lua_pop(L,1);};
+        lua_pushnumber(L,double(s.profile.placeId));put("PlaceId");
+        lua_pushnumber(L,double(s.profile.gameId));put("GameId");
+        lua_pushinteger(L,0);put("PlaceVersion");
+        lua_pushstring(L,s.profile.jobId.c_str());put("JobId");
+        lua_pushliteral(L,"");put("PrivateServerId");
         pushDefaultEnum(L,"CreatorType","User");
         property(L,model,"CreatorType",-1);
         lua_pop(L,1);
@@ -4993,6 +5019,11 @@ int mainImpl(int argc, char** argv) {
         // Explicit capability check for launchers requiring this build.
         if (arg == "--job-limits") continue;
 #endif
+        if((arg=="--place-id" || arg=="--game-id" || arg=="--user-id" ||
+            arg=="--player-name" || arg=="--job-id" || arg=="--executor") && i+1<argc){
+            if(!s.profile.set(arg,argv[++i]))return 2;
+            continue;
+        }
         if(arg=="--script-path" && i+1<argc){
             s.scriptPath=argv[++i];
             const auto& p=s.scriptPath;
@@ -5185,8 +5216,13 @@ int mainImpl(int argc, char** argv) {
         lua_callbacks(L)->debugstep = step;
         lua_callbacks(L)->debugprotectederror = protectedError;
         lua_singlestep(L, 1);
+        const auto& profile=s.profile;
+        string profileMeta=R"(,"profile":{"PlaceId":)"+std::to_string(profile.placeId)+
+            R"(,"GameId":)"+std::to_string(profile.gameId)+R"(,"UserId":)"+std::to_string(profile.userId)+
+            R"(,"PlayerName":)"+quote(profile.playerName,true)+R"(,"JobId":)"+quote(profile.jobId,true)+
+            R"(,"executor":)"+quote(profile.executor?"executor":"plain",true)+"}";
         emit(L, "start", "-- Observed path. External calls are simulated. Opaque handles are placeholders.",-1,
-             hostInfo+",\"script_path\":"+quote(s.scriptPath,true)+(s.clientStartup?",\"client_startup\":true":"")+",\"replay_seed\":"+std::to_string(s.replaySeed));
+             hostInfo+profileMeta+",\"script_path\":"+quote(s.scriptPath,true)+(s.clientStartup?",\"client_startup\":true":"")+",\"replay_seed\":"+std::to_string(s.replaySeed));
         if(!probe.empty()){
             if(probe=="true"||probe=="false")lua_pushboolean(L,probe=="true");
             else lua_pushinteger(L,std::atoi(probe.c_str()));

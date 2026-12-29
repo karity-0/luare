@@ -2,6 +2,22 @@
 
 Use the [desktop guide](../docs/traces.md) for trace views and replay. The commands below run from `logger/`.
 
+## Luau environment
+
+Run the supervisor from this directory with a local JSON profile.
+
+```sh
+python3 -I isolated.py --stdin --profile profile.json --script-path Workspace.Script < example.luau
+```
+
+```json
+{"PlaceId":0,"GameId":0,"PlayerName":"Player","UserId":0,"JobId":"","executor":"plain"}
+```
+
+All fields are optional. The example shows the defaults. The supervisor accepts up to 4096 bytes and rejects duplicate or unknown keys. IDs are integers from 0 through 2^53 − 1. Player names use 1–32 ASCII letters, digits or underscores. Job IDs allow the same characters and hyphens up to 128 characters. The worker receives values as arguments. The start event includes the resolved profile and script path.
+
+The path is a dotted Instance name with up to 16 components and 128 UTF-8 bytes. The default follows the [Studio chunk probe](../tools/studio/chunk_probe.luau). Both Luau backend functions accept `script_path` and a `profile` dictionary. The native binary accepts `--place-id`, `--game-id`, `--player-name`, `--user-id`, `--job-id`, `--executor` and `--script-path`.
+
 ## Isolated workers
 
 The desktop defaults to **Isolated · Luau**. Lua 5.3 uses a separate worker. Discord traces always use isolation. All three execute the input.

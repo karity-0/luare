@@ -983,6 +983,17 @@ assert(not pcall(make,1,2,3,4))""")
         self.assertIn("Density value of -10",warnings[0]["code"])
         self.assertIn("AcousticAbsorption value of 2",warnings[-1]["code"])
 
+    def test_environment_profile(self):
+        self.trace("""
+assert(game.PlaceId==920587237 and game.GameId==11111111111 and game.JobId=="job-1")
+local p=game.Players.LocalPlayer
+assert(p.Name=="Alice" and p.UserId==5000000123 and game.Players.Alice==p)
+assert(game.Players:GetPlayerByUserId(p.UserId)==p)
+""","--place-id","920587237","--game-id","11111111111","--job-id","job-1",
+                   "--player-name","Alice","--user-id","5000000123","--executor","executor")
+        self.assertEqual(self.rows[0]["profile"],dict(PlaceId=920587237,GameId=11111111111,
+            JobId="job-1",PlayerName="Alice",UserId=5000000123,executor="executor"))
+
     def test_custom_script_path(self):
         self.trace("""
 assert(script:GetFullName()=="Workspace.My Folder.Test" and script.Name=="Test")

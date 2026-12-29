@@ -12,6 +12,41 @@ READY=b'luaRE-isolated-v2\n'
 # Set once by the single-request CLI after worker verification. Every retry
 # must use the same chunk label, including compact and button traces.
 _script_path=None
+_profile=None
+
+def profile_args(profile):
+    """Validate before spawn. Only bounded scalar arguments cross into Luau."""
+    import re
+    flags={"PlaceId":"--place-id","GameId":"--game-id","UserId":"--user-id",
+           "PlayerName":"--player-name","JobId":"--job-id","executor":"--executor"}
+    if type(profile) is not dict or profile.keys()-flags.keys():
+        raise ValueError("Invalid environment profile keys")
+    args=[]
+    for key,value in profile.items():
+        if key in ("PlaceId","GameId","UserId"):
+            valid=type(value) is int and 0<=value<2**53
+        elif key=="executor":
+            valid=value in ("plain","executor")
+        else:
+            pattern=r"[A-Za-z0-9_]{1,32}" if key=="PlayerName" else r"[A-Za-z0-9_-]{0,128}"
+            valid=isinstance(value,str) and re.fullmatch(pattern,value)
+        if not valid:raise ValueError("Invalid environment profile field "+key)
+        args.extend((flags[key],str(value)))
+    return args
+
+
+def read_profile(path):
+    with Path(path).open('rb') as stream:
+        raw=stream.read(4097)
+    if len(raw)>4096:raise ValueError("Profile exceeds 4096 bytes")
+    def unique(pairs):
+        obj=dict(pairs)
+        if len(obj)!=len(pairs):raise ValueError("Duplicate profile key")
+        return obj
+    profile=json.loads(raw.decode("utf8"),object_pairs_hook=unique)
+    profile_args(profile)
+    return profile
+
 
 
 def await_isolation(selector, child, deadline):
@@ -31,12 +66,16 @@ def await_isolation(selector, child, deadline):
     return True
 
 
-def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None, script_path=None):
+def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None, script_path=None, profile=None):
     if binary not in ('logger-linux','logger53-linux'):
         raise ValueError('Unknown isolated worker')
     if len(data)>MAX:
         raise ValueError('input limit')
     args=[ROOT/'.build'/binary,'trace','-','--json','--summary','--limit',str(limit)]
+    if profile is None:profile=_profile
+    if profile is not None:
+        if binary!='logger-linux':raise ValueError('Profiles require Luau')
+        args.extend(profile_args(profile))
     if script_path is None:script_path=_script_path
     if script_path is not None:
         if (binary!='logger-linux' or not isinstance(script_path,str) or not script_path
@@ -970,6 +1009,17 @@ if __name__=='__main__':
             sys.exit('Invalid Luau replay seed')
         seed=int(value[0])
     verify(binary)
+    if '--profile' in sys.argv[2:] or '--profile-json' in sys.argv[2:]:
+        flag='--profile' if '--profile' in sys.argv[2:] else '--profile-json'
+        values=sys.argv[sys.argv.index(flag,2)+1:][:1]
+        if (binary!='logger-linux' or len(values)!=1 or
+            sys.argv.count('--profile')+sys.argv.count('--profile-json')!=1):
+            sys.exit('Invalid Luau environment profile')
+        try:
+            _profile=read_profile(values[0]) if flag=='--profile' else json.loads(values[0])
+            profile_args(_profile)
+        except (OSError,ValueError,RecursionError) as exc:
+            sys.exit(f'Invalid profile. {exc}')
     if '--script-path' in sys.argv[2:]:
         values=sys.argv[sys.argv.index('--script-path',2)+1:][:1]
         if len(values)!=1 or sys.argv.count('--script-path')!=1:sys.exit('Invalid Luau script path')

@@ -1505,6 +1505,37 @@ assert(not pcall(make,1,2,3,4))"""
             self.assertEqual(len(warnings),6)
             self.assertIn("FrictionWeight value of 200",warnings[3]["code"])
 
+    def test_profile_file(self):
+        import json, subprocess, sys, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"profile.json"
+            path.write_text('{"PlaceId":42,"PlayerName":"Test"}')
+            proc=subprocess.run([sys.executable,"-I",str(isolated.ROOT/"isolated.py"),"--stdin",
+                                 "--profile",str(path)],input=b'assert(game.PlaceId==42)',
+                                 capture_output=True,timeout=25)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            self.assertEqual(json.loads(proc.stdout.splitlines()[0])["profile"]["PlayerName"],"Test")
+            for bad in ('{"PlaceId":1,"PlaceId":2}'," "*4096+"{}","null"):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):isolated.read_profile(path)
+
+    def test_profile_validation(self):
+        for bad in ([], {"PlaceId":True},{"GameId":-1},{"UserId":2**53},{"PlayerName":""},
+                    {"PlayerName":"a/b"},{"JobId":"a"*129},{"executor":"other"},{"unknown":1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                isolated.capture(b"",profile=bad)
+
+    def test_profile(self):
+        import json
+        profile=dict(PlaceId=920587237,GameId=11111111111,PlayerName="Alice",
+                     UserId=5000000123,JobId="job-1",executor="plain")
+        rc,out=isolated.capture(b'''assert(game.PlaceId==920587237 and game.GameId==11111111111)
+local p=game.Players.LocalPlayer
+assert(game.JobId=="job-1" and p.Name=="Alice" and p.UserId==5000000123)''',profile=profile)
+        self.assertEqual(rc,0,out[-600:])
+        self.assertEqual(json.loads(out.splitlines()[0])["profile"],profile)
+
     def test_custom_script_path(self):
         rc,out=isolated.capture(b'''assert(debug.info(1,"s")=="Workspace.Tests.Main")
 assert(debug.traceback():find("Workspace.Tests.Main:2",1,true))
