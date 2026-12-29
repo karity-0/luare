@@ -78,3 +78,22 @@ python -B tools/recovery_score.py .build/comparison
 Scoring reads A, B and C plus the component and regression files. Review `scores.json` and `comparison.md` alongside replay mismatches. Agreement only covers the tested inputs.
 
 For the [quality suite](../docs/recovery-quality.md), run `python -B tools/recovery_quality.py` with the native inspector also available. Add `--baseline` to compare against local Git commit `b7f79d2` and generate `.build/quality/cases.html`. The driver calls `recovery_quality.cjs` for each version. Use `--reuse` only for unchanged recordings.
+
+## Register VM recovery
+
+Enable **decompile** to lift a supported standalone register program. The frontend recognizes handler effects and reads the literal instruction graph. Supported constructs include numeric loops, forward conditionals, table accesses, fixed-arity calls and returns. Unsupported closures, control flow or dynamic operands can prevent a complete lift. Register names are synthetic.
+
+For embedded programs, **VM program** lists instructions and unresolved pool slots. **VM function** accepts an environment and constant pool. Both are partial inspection views. They omit wrapper effects. Discord full output includes these views in the analysis JSON.
+
+If you own both builds, use the local CLI with the matching standalone Vmify output from the same source and build settings. Example using the authored fixtures on Linux or WSL2:
+
+```sh
+dir=$(mktemp -d)
+f=tests/fixtures/prometheus
+for preset in Medium Strong; do
+  python -B tools/register_symbols.py "$f/$preset.lua" --export-from "$f/Vmify.lua" --output "$dir/$preset.json"
+  python -B tools/register_symbols.py "$f/$preset.lua" --symbols "$dir/$preset.json" --output "$dir/$preset.lua"
+done
+```
+
+Export checks the instruction sequence and known constants. The JSON contains plaintext string slots and a SHA-256 digest of the normalized target text. Keep it private. Matching shapes alone cannot prove that two builds have the same strings. Use a trusted matching artifact and review the candidate. The CLI refuses to overwrite files. The plugin also accepts the parsed JSON in the `register_symbols` option. No symbol files are discovered automatically or read by the Discord worker.

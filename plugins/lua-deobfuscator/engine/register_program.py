@@ -237,3 +237,29 @@ def inspect_embedded(source):
         ArithmeticError,
     ):
         return
+
+
+def with_symbols(source, program, symbols):
+    """Use explicitly supplied constants only for their exact source."""
+    import hashlib
+    from register_lift import lift
+
+    if (
+        not isinstance(symbols, dict)
+        or symbols.get("sha256") != hashlib.sha256(source.encode()).hexdigest()
+    ):
+        return
+    values = symbols.get("strings")
+    slots = program["unresolved"]
+    if (
+        not slots
+        or not isinstance(values, dict)
+        or set(values) != {str(k) for k in slots}
+    ):
+        return
+    if any(not isinstance(v, str) or len(v) > 16384 for v in values.values()):
+        return
+    pool = {**program["constants"], **{key: values[str(key)] for key in slots}}
+    candidate = lift(program["instructions"], pool)
+    if candidate and not TSContext(candidate).root.has_error:
+        return candidate

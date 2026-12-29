@@ -183,7 +183,17 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
                 view = template(program)
                 if view:
                     details["views"]["VM function"] = view
-                details["notes"].append("Embedded program only. Wrapper effects and dynamic fields unresolved.")
+                from register_program import with_symbols
+                candidate = with_symbols(source, program, options.get("register_symbols"))
+                if candidate:
+                    details["views"]["Static source"] = result
+                    details["passes"].extend(["build-symbols", "register-lift"])
+                    details["kind"] = "VM candidate"
+                    details["decompiled"] = True
+                    details["notes"].append("Embedded program with supplied build symbols. Wrapper effects excluded.")
+                    result = candidate
+                else:
+                    details["notes"].append("Embedded program only. Wrapper effects and dynamic fields unresolved.")
             else:
                 details["notes"].append("No supported VM detected.")
         elif "dispatcher" in ir and "functions" not in ir:

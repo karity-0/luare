@@ -6,6 +6,7 @@
 - Distinguish formatting, unsupported inputs and recovery candidates in the desktop and Discord interfaces.
 - Recover supported single-entry ordered control-flow trees. Identify register VM dispatchers from syntax and retain the original source when opcode semantics are unresolved.
 - Add five reproducible Prometheus fixtures generated from authored source.
+- Lift supported standalone register programs and show partial functions for embedded dispatchers. The [local build symbol tool](tools/README.md#register-vm-recovery) can supply missing strings from an owner's matching build.
 
 ### Local server and Discord
 - Check the local Host header on GET and POST.

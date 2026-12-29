@@ -30,6 +30,33 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual((code, pool), (11508709, 6044269))
         self.assertTrue(set("ABCD") <= set(roles.values()))
 
+    def test_build_symbols(self):
+        from tools.register_symbols import export
+
+        for preset in ("Medium", "Strong"):
+            raw = source(preset)
+            symbols = export(source("Vmify"), raw)
+            self.assertEqual(
+                symbols["strings"], {"6": "result", "8": "print", "9": "total"}
+            )
+            self.assertEqual(set(symbols), {"sha256", "strings"})
+            options = {"decompile": True, "register_symbols": symbols}
+            out, details = transform(raw, options)
+            self.assertEqual(details["kind"], "VM candidate")
+            self.assertTrue(details["decompiled"])
+            self.assertIn("build-symbols", details["passes"])
+            self.assertIn('print("total", result)', out)
+            self.assertNotIn("pool[", out)
+            for bad in (
+                raw + " ",
+                source("Medium" if preset == "Strong" else "Strong"),
+            ):
+                result, info = transform(bad, options)
+                self.assertEqual(info["kind"], "unsupported")
+                self.assertTrue(result == bad)
+            with self.assertRaises(ValueError):
+                export(source("Vmify").replace("{53,2;0}", "{53;2;10}"), raw)
+
     def test_medium_program(self):
         raw = source("Medium")
         out, details = transform(raw, {"decompile": True})
@@ -150,6 +177,15 @@ saved("effect",math.floor(returned),math.floor(result))"""
             )
             for binary in ("logger-linux", "logger53-linux"):
                 self.assertEqual(effects(wrapped, binary), expected)
+            from tools.register_symbols import export
+
+            symbols = export(source("Vmify"), source(name))
+            candidate, info = transform(
+                source(name), {"decompile": True, "register_symbols": symbols}
+            )
+            self.assertIn("build-symbols", info["passes"])
+            for binary in ("logger-linux", "logger53-linux"):
+                self.assertEqual(effects(candidate, binary), expected)
         self.assertEqual(expected, ['print("total", 12)', 'print("effect", 12, 12)'])
         for name in PRESETS:
             with self.subTest(preset=name):
