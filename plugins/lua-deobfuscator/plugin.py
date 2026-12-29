@@ -66,7 +66,7 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
                 details["notes"].append("Inferred array encoding. Verify the candidate before use.")
 
     selected = []
-    if options.get("cff_unflatten"):
+    if options.get("cff_unflatten") or options.get("decompile"):
         selected.append(UnflattenCFFPass())
     if options.get("number_folding", True):
         selected.append(NumberFoldPass())

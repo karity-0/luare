@@ -16,6 +16,12 @@ class UnflattenCFFPass(Pass):
             if node.type != "while_statement":
                 continue
             rep = self._try_unflatten(ctx, node)
+            if rep is None:
+                from .ordered_cff import recover
+                try:
+                    rep = recover(ctx, node)
+                except (_Bail, ValueError, IndexError, RecursionError):
+                    continue
             if rep is not None:
                 reps.append(rep)
         # 겹치는(중첩) 디스패치는 바깥 우선 — apply_replacements 가 처리,
@@ -476,9 +482,6 @@ class Structurer:
             stay_cond, entry, follow = cond, a, b
         else:
             stay_cond, entry, follow = "not (" + cond + ")", b, a
-        # header 에 work 가 있으면(루프 불변 재실행) 단순 while 로는 부정확
-        if self.cfg[header].work:
-            return None
         # 단일 exit 만 (follow 외 다른 탈출 없음) — body 노드의 successor 중
         # body 밖이면서 follow 가 아닌 게 있으면 bail
         for x in body:
@@ -489,16 +492,25 @@ class Structurer:
 
     # --- emit ------------------------------------------------------
     def emit_all(self):
+        self.fuel = 4 * len(self.cfg)
         return "\n".join(self._emit(self.init, END))
 
     def _emit(self, n, stop):
         out = []
         while n != stop and n != END:
+            self.fuel -= 1
+            if self.fuel < 0:
+                raise _Bail()
             if n in self.loops and n not in self.done_loops:
                 self.done_loops.add(n)
                 stay, entry, follow = self.loops[n]
                 body = self._emit(entry, n)
-                out.append("while " + stay + " do")
+                if self.cfg[n].work:
+                    out.append("while true do")
+                    out.extend(self.cfg[n].work)
+                    out.append("if not (" + stay + ") then break end")
+                else:
+                    out.append("while " + stay + " do")
                 out.extend(body)
                 out.append("end")
                 n = follow
