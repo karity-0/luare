@@ -983,6 +983,18 @@ assert(not pcall(make,1,2,3,4))""")
         self.assertIn("Density value of -10",warnings[0]["code"])
         self.assertIn("AcousticAbsorption value of 2",warnings[-1]["code"])
 
+    def test_executor_sandbox(self):
+        self.trace("assert(getgenv==nil and readfile==nil and writefile==nil and request==nil)")
+        self.trace("""
+assert(getgenv().request==request and type(request)=="function")
+assert(not pcall(readfile,"/etc/passwd"))
+writefile("a", "one")
+writefile("a", "two"..string.char(0))
+assert(readfile("a")=="two"..string.char(0))
+assert(not pcall(request,{Url="https://example.invalid/"}))
+""","--executor","executor")
+        self.trace('assert(not pcall(readfile,"a"))',"--executor","executor")
+
     def test_environment_profile(self):
         self.trace("""
 assert(game.PlaceId==920587237 and game.GameId==11111111111 and game.JobId=="job-1")

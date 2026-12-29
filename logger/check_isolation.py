@@ -1505,6 +1505,26 @@ assert(not pcall(make,1,2,3,4))"""
             self.assertEqual(len(warnings),6)
             self.assertIn("FrictionWeight value of 200",warnings[3]["code"])
 
+    def test_executor_sandbox(self):
+        plain=b"assert(getgenv==nil and writefile==nil and readfile==nil and request==nil)"
+        rc,out=isolated.capture(plain)
+        self.assertEqual(rc,0,out[-600:])
+        profile={"executor":"executor"}
+        rc,out=isolated.capture(b'''assert(getgenv().readfile==readfile)
+assert(not pcall(readfile,"/etc/passwd"))
+writefile("state","abc")
+assert(readfile("state")=="abc")
+assert(not pcall(request,{Url="https://example.invalid/"}))
+local full=string.rep("A",1024*1024)
+writefile("full",full)
+assert(readfile("full")==full)
+assert(not pcall(writefile,"big",string.rep("A",1024*1024+1)))
+''',profile=profile)
+        self.assertEqual(rc,0,out[-600:])
+        self.assertIn(b'"event":"blocked"',out)
+        rc,out=isolated.capture(b'assert(not pcall(readfile,"state"))',profile=profile)
+        self.assertEqual(rc,0,out[-600:])
+
     def test_profile_file(self):
         import json, subprocess, sys, tempfile
         from pathlib import Path

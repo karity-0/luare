@@ -1499,6 +1499,8 @@ struct Session {
     int callbackDepth=0, fires=0;
     int localPlayerId=0, mouseRef=0;
     int entryScript=0;
+    std::unordered_map<string,string> guestFiles;
+    size_t guestFileBytes=0;
     EnvironmentProfile profile;
     string scriptPath="Workspace.Script";
     size_t initialHeap=0;
@@ -4623,7 +4625,6 @@ void step(lua_State* L, lua_Debug* ar) {
 #if defined(LOGGER_ISOLATED) || defined(_WIN32)
 #include "unicode.inc"
 #endif
-#ifdef LOGGER_ISOLATED
 // Guest globals only. No controller environment exists in this worker.
 int guestGlobals(lua_State* L){
     lua_pushvalue(L,LUA_GLOBALSINDEX);
@@ -4631,6 +4632,40 @@ int guestGlobals(lua_State* L){
     emit(L,"call","getgenv() -- guest environment");
     return 1;
 }
+int guestFile(lua_State* L){
+    auto& s=session(L);
+    bool write=lua_toboolean(L,lua_upvalueindex(1));
+    luaL_checktype(L,1,LUA_TSTRING);
+    auto key=bytes(L,1);
+    if(key.empty() || key.size()>256 || key.find(char(0))!=string_view::npos)
+        engineError(L,"Invalid virtual filename");
+    auto it=s.guestFiles.find(string(key));
+    if(write){
+        luaL_checktype(L,2,LUA_TSTRING);
+        auto value=stringData(L,2);
+        size_t prior=it==s.guestFiles.end()?0:it->second.size();
+        if(value.size()>MiB || s.guestFileBytes-prior+value.size()>4*MiB ||
+           (it==s.guestFiles.end() && s.guestFiles.size()>=128))
+            engineError(L,"Virtual file budget exceeded");
+        s.guestFiles[string(key)]=string(value);
+        s.guestFileBytes=s.guestFileBytes-prior+value.size();
+        emit(L,"call","writefile("+quote(key)+", ...) -- memory only",-1,
+             R"(,"virtual_file":true,"input_bytes":)"+std::to_string(value.size()));
+        return 0;
+    }
+    if(it==s.guestFiles.end())engineError(L,"Virtual file not found");
+    lua_pushlstring(L,it->second.data(),it->second.size());
+    emit(L,"call","readfile("+quote(key)+") -- memory only",-1,R"(,"virtual_file":true)");
+    return 1;
+}
+int guestRequest(lua_State* L){
+    luaL_checktype(L,1,LUA_TTABLE);
+    lua_rawgetfield(L,1,"Url");
+    luaL_checktype(L,-1,LUA_TSTRING);
+    emit(L,"blocked","-- blocked: request("+displayString(L,-1,512)+")",-1,R"(,"operation":"request")");
+    engineError(L,"Network access is disabled");
+}
+#ifdef LOGGER_ISOLATED
 int virtualElapsed(lua_State* L){
     auto& s=session(L);
     ++s.frameReads;s.lastFrameRead=s.steps;
@@ -4967,8 +5002,6 @@ void prepare(lua_State* L, Session& s) {
         }
         lua_pop(L,1);
     }
-    lua_pushcfunction(L,guestGlobals,"getgenv");
-    lua_setglobal(L,"getgenv");
     lua_pushcfunction(L,virtualElapsed,"time");
     lua_setglobal(L,"time");
     lua_pushcfunction(L,virtualTimestamp,"tick");
@@ -4987,6 +5020,15 @@ void prepare(lua_State* L, Session& s) {
         lua_setglobal(L,name);
     }
 #endif
+    if(s.profile.executor){
+        lua_pushcfunction(L,guestGlobals,"getgenv");lua_setglobal(L,"getgenv");
+        lua_pushcfunction(L,guestRequest,"request");lua_setglobal(L,"request");
+        for(bool write:{false,true}){
+            auto name=write?"writefile":"readfile";
+            lua_pushboolean(L,write);
+            lua_pushcclosure(L,guestFile,name,1);lua_setglobal(L,name);
+        }
+    }
     if(s.json && (s.summary || s.flow
 #ifdef LOGGER_ISOLATED
         || s.effectsOnly

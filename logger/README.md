@@ -18,6 +18,8 @@ All fields are optional. The example shows the defaults. The supervisor accepts 
 
 The path is a dotted Instance name with up to 16 components and 128 UTF-8 bytes. The default follows the [Studio chunk probe](../tools/studio/chunk_probe.luau). Both Luau backend functions accept `script_path` and a `profile` dictionary. The native binary accepts `--place-id`, `--game-id`, `--player-name`, `--user-id`, `--job-id`, `--executor` and `--script-path`.
 
+The default `plain` profile has no executor globals. Set `executor` to `"executor"` for `getgenv`, `writefile`, `readfile` and `request`. Files are per-run memory entries (128 names, 1 MiB per file, 4 MiB total). Requests never contact a network.
+
 ## Isolated workers
 
 The desktop defaults to **Isolated · Luau**. Lua 5.3 uses a separate worker. Discord traces always use isolation. All three execute the input.
