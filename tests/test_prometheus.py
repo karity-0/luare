@@ -22,11 +22,33 @@ class CorpusTests(unittest.TestCase):
                     self.assertEqual(details["kind"], "unsupported")
                     self.assertTrue(result == raw)
 
-    def test_dispatcher(self):
+    def test_vmify_recovery(self):
         raw = source("Vmify")
         out, d = transform(raw, {"decompile": True})
+        self.assertTrue(d["decompiled"])
+        self.assertEqual(d["kind"], "VM candidate")
+        self.assertIn("VM dispatcher", d["views"])
+        self.assertIn("for ", out)
+        self.assertIn("if ", out)
+        self.assertIn("total", out)
+        self.assertNotIn("while true", out)
+        self.assertLess(len(out), len(raw) // 4)
+        # Replacing a program literal must propagate through the actual lift.
+        updated, info = transform(raw.replace('"total"', '"changed"'), {"decompile": True})
+        self.assertTrue(info["decompiled"])
+        self.assertIn("changed", updated)
+        self.assertNotIn("total", updated)
+        for malformed in (raw.replace("B=B+1", "B=B-1"), 'print(42) ' + raw):
+            self.assertFalse(transform(malformed, {"decompile": True})[1]["decompiled"])
+
+    def test_dispatcher(self):
+        raw = source("Vmify")
+        # Keep unsupported behavior for an ambiguous loader with a duplicated record.
+        invalid = raw.replace('{53,8;"print"}', '{53,8;"print"},{53,8;"other"}')
+        self.assertNotEqual(invalid, raw)
+        out, d = transform(invalid, {"decompile": True})
         self.assertEqual(d["kind"], "unsupported")
-        self.assertTrue(out == raw)
+        self.assertTrue(out == invalid)
         self.assertIn("VM dispatcher", d["views"])
         from vm_frontend_prometheus import dispatcher
         info = dispatcher(raw)

@@ -177,7 +177,16 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
             details["notes"].append("No supported VM detected.")
         elif "dispatcher" in ir and "functions" not in ir:
             details["views"]["VM dispatcher"] = json.dumps(ir["dispatcher"], indent=2)
-            details["notes"].append("Instruction dispatcher detected. Opcode semantics unresolved.")
+            from register_program import recover as recover_program
+            candidate = recover_program(source)
+            if candidate:
+                details["views"]["Static source"] = result
+                details["passes"].append("register-lift")
+                details["kind"] = "VM candidate"
+                details["decompiled"] = True
+                result = candidate
+            else:
+                details["notes"].append("Instruction dispatcher detected. Opcode semantics unresolved.")
         elif "functions" not in ir:
             details["views"]["Raw IR"]=json.dumps(ir, ensure_ascii=False, indent=2)
         elif ir.get("observed_only"):
