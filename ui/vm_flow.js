@@ -47,7 +47,7 @@ function vmOperand(nodes,step,until,id,expected,depth=0,floor=step.fetch.id){
   if(!Object.is(observedVMNumber(n.op,...n.value),expected))return null;
   const a=vmOperand(nodes,step,until,n.x,n.value[0],depth+1,floor);
   const b=vmOperand(nodes,step,until,n.y,n.value[1],depth+1,floor);
-  return a&&b?{op:n.op,a,b,value:expected}:null;
+  return a&&b?{op:n.op,a,b,value:expected,producer:n}:null;
 }
 
 function vmSlot(n){return 't'+n.table+'['+n.key+']';}
@@ -1151,26 +1151,22 @@ function vmFragments(flow,rows){
 // the event views rather than being silently dropped from this projection.
 // Link a scalar store to an entry argument by register identity. Equal
 // numbers alone never establish provenance. Refuse reused or captured slots.
-function vmInputStores(graph,rows){
-  const out=new Map(),trace=rows.at(-1)?.trace_ir;
+function vmInputRegister(rows){
+  const trace=rows.at(-1)?.trace_ir;
   const root=trace?.functions?.find(f=>f.id===trace.root);
-  if(!root||!root.vararg||root.ops.length>8192||!root.locals?.length)return out;
+  if(!root||!root.vararg||root.ops.length>8192||!root.locals?.length)return null;
   const at=root.ops.findIndex(x=>x[4]==='GETVARARGS');
   const arg=root.ops[at];
-  if(arg?.[4]!=='GETVARARGS'||arg[6]!==2||!arg[2])return out;
+  if(arg?.[4]!=='GETVARARGS'||arg[6]!==2||!arg[2])return null;
   const reg=arg[5],slot=root.locals.find(l=>l[0]===reg&&l[1]===arg[1]);
-  if(!slot||slot[2]!==root.ops.at(-1)[1])return out;
+  if(!slot||slot[2]!==root.ops.at(-1)[1])return null;
   for(const x of root.ops.slice(at+1)){
-    if(!x[2]&&x[4]!=='capture')return out;
+    if(!x[2]&&x[4]!=='capture')return null;
     if(x[4]==='capture'){
-      if(!x[5]||x[5]===257+reg)return out;
-    }else if(x[5]<=reg&&!/^(SET|JUMP|RETURN|CLOSEUPVALS)/.test(x[4]))return out;
+      if(!x[5]||x[5]===257+reg)return null;
+    }else if(x[5]<=reg&&!/^(SET|JUMP|RETURN|CLOSEUPVALS)/.test(x[4]))return null;
   }
-  for(const s of graph.steps)for(const w of s.writes){
-    if(w.proto===root.id&&w.host?.[5]===reg&&/^SETTABLE/.test(w.host[4])&&!w.x&&Number.isFinite(w.value))
-      out.set(w.id,'inputValue');
-  }
-  return out;
+  return {reg,proto:root.id};
 }
 
 function projectVM(flow,rows){
@@ -1179,10 +1175,68 @@ function projectVM(flow,rows){
   if(partial||steps.length>512||rows.at(-1)?.event!=='return')return null;
   const emitted=[],cells=new Set(),tables=new Set(),saved=new Set(boundaries.map(b=>b.store));
   const outputCount=rows.filter(r=>r.event==='output').length;
-  if(!outputCount||rows.some(r=>['blocked','write','read','call','protected_error'].includes(r.event)))return null;
-  if(steps.reduce((n,s)=>n+s.effects.filter(e=>e.kind==='output').length,0)!==outputCount)return null;
+  if(rows.some(r=>['blocked','write','read','call','protected_error'].includes(r.event)))return null;
   const at=(n,text)=>emitted.push({row:rows[n.before]||rows[0],text});
-  const names=new Set(),inputs=vmInputStores(flow.graph,rows),latest=new Map();
+  const names=new Set(),input=vmInputRegister(rows),latest=new Map(),outputs=new Set();
+  const trace=rows.at(-1).trace_ir,previous=new Map(),targets=new Set();
+  for(const f of trace?.functions||[])for(const x of f.ops){
+    if(x[2])previous.set(f.id+'/'+x[1],x);
+    if(/^(JUMP|FOR)/.test(x[4]))targets.add(f.id+'/'+(x[0]+1+x[8]));
+  }
+  const before=(n,x)=>x&&!targets.has(n.proto+'/'+x[0])&&previous.get(n.proto+'/'+x[0]);
+  // Resolve leaf operands by producer and register. Equal numbers alone
+  // cannot establish input identity. Stop at control or call boundaries.
+  function leaf(n,r,value){
+    let x=n.host;
+    for(let i=0;x&&i<32;i++){
+      if(input&&n.proto===input.proto&&input.reg===r){
+        names.add('inputValue');return 'inputValue';
+      }
+      x=before(n,x);
+      if(!x||/^(JUMP|FOR|CALL|RETURN|GETVARARGS|CLOSURE|NAMECALL)/.test(x[4]))break;
+      if(x[5]!==r)continue;
+      if(x[4]==='MOVE'){r=x[6];continue;}
+      if(x[4]==='LOADK'&&Object.is(value,x[10])||x[4]==='LOADN'&&Object.is(value,x[8]))return vmLiteral(value);
+      break;
+    }
+    return null;
+  }
+  const uncertain=new Set();
+  function formula(t,n,r){
+    if(!t)return null;
+    if(t.read){
+      const load=t.read;
+      if(!load.z||latest.get(vmSlot(load))!==load.z||!Object.is(nodes[load.z]?.value,load.value))return null;
+      return vmSlot(load);
+    }
+    if(!t.op){
+      const text=leaf(n,r,t.value);
+      if(!text)uncertain.add(n.id);
+      return text||vmLiteral(t.value);
+    }
+    const p=t.producer,h=p.host;
+    const math=/^(ADD|SUB|MUL|DIV|IDIV|MOD|POW)K?$/.test(h?.[4]);
+    const a=formula(t.a,p,math?h[6]:null);
+    const b=math&&h[4].endsWith('K')&&Object.is(h[10],t.b.value)?vmLiteral(t.b.value):
+      formula(t.b,p,math?h[7]:null);
+    return a&&b?formatVMCalculation(t.op,a,b):null;
+  }
+  function literalOutput(n){
+    const call=n.host,arg=before(n,call),fn=before(n,arg),row=rows[n.before];
+    if(row?.event!=='output'||flow.graph.bindings?.get(n.id)?.row!==row||
+       call?.[4]!=='CALL'||call[6]!==2||call[7]!==1||arg?.[4]!=='LOADK'||arg[5]!==call[5]+1||
+       fn?.[4]!=='GETGLOBAL'||fn[5]!==call[5]||!['"warn"','"print"'].includes(fn[10]))return null;
+    const k=arg[10];
+    if(!Number.isFinite(k)&&!(typeof k==='string'&&/^"(?:[^"\\\x00-\x1f\u2028\u2029]|\\(?:[\\nrt"]|\d{3}))*"$/.test(k)))return null;
+    const text=fn[10].slice(1,-1)+'('+k+')';
+    return text===row.code?text:null;
+  }
+  for(const n of nodes.slice(1,steps[0].fetch.id)){
+    if(n.op!=='call'||rows[n.before]?.event!=='output')continue;
+    const text=literalOutput(n);
+    if(!text||outputs.has(n.before))return null;
+    outputs.add(n.before);at(n,text);
+  }
   let depth=0;
   const line=(n,text)=>at(n,'    '.repeat(depth)+text);
   // A cycle needs the same state update, same outputs and an opposite
@@ -1226,20 +1280,33 @@ function projectVM(flow,rows){
     for(const effect of s.effects){
       const n=effect.node;
       if(effect.kind==='output'){
-        if(!effect.source||!cells.has(effect.source.table+'/'+effect.source.key))return null;
-        line(n,effect.text);
+        const src=effect.source;
+        const text=src&&cells.has(src.table+'/'+src.key)&&src.z===latest.get(vmSlot(src))?
+          effect.text:literalOutput(n);
+        if(!text||outputs.has(n.before))return null;
+        outputs.add(n.before);line(n,text);
       }else if(!saved.has(n.id)){
         if(!effect.numeric)return null;
         // Never emit a read from an instruction stream or unknown prior cell.
         for(const m of effect.rhs.matchAll(/t(\d+)\[(\d+)\]/g))if(!cells.has(m[1]+'/'+m[2]))return null;
         cells.add(n.table+'/'+n.key);tables.add(n.table);
-        const input=inputs.get(n.id);
-        if(input)names.add(input);
+        const tree=vmOperand(nodes,s,n.id,n.x,n.value);
+        const rhs=formula(tree,n,n.host?.[5]);
+        if(!rhs)return null;
         latest.set(vmSlot(n),n.id);
-        line(n,effect.target+' = '+(input||effect.rhs));
+        line(n,effect.target+' = '+rhs+(uncertain.size?' -- observed operands':''));
       }
     }
     if(loop&&i===loop.tail){
+      // A folded lap still consumes each witnessed output exactly once.
+      // Advance the cell versions for reads following the last lap.
+      for(const lap of steps.slice(i+1,loop.after))for(const e of lap.effects){
+        if(e.kind==='output'){
+          if(!e.source||outputs.has(e.node.before)||latest.get(vmSlot(e.source))!==e.source.z)return null;
+          outputs.add(e.node.before);
+        }else if(e.numeric)latest.set(vmSlot(e.node),e.node.id);
+        else return null;
+      }
       depth--;line(s.fetch,'until not ('+loop.test+')');
       i=loop.after-1;loop=null;continue;
     }
@@ -1267,17 +1334,26 @@ function projectVM(flow,rows){
       depth--;line(s.fetch,'end');line(s.fetch,'sub_'+s.leave.entry+'()');
     }
   }
-  // Only propagate a single, directly returned cell through a matching
-  // final load. Other terminal values remain outside the projection.
-  const ret=nodes.at(-1),load=nodes[ret?.x];
+  if(outputs.size!==outputCount)return null;
+  const ret=nodes.at(-1),tail=rows.at(-1),last=steps.at(-1);
+  let returned=false;
   if(ret?.op==='return'&&ret.host?.[4]==='RETURN'&&ret.host[6]===2&&
-     ret.proto===rows.at(-1).trace_ir?.root&&load?.op==='fetch'&&load.z&&
-     latest.get(vmSlot(load))===load.z&&nodes[load.z]?.value===ret.value&&
-     load.value===ret.value&&ret.frame===load.frame&&ret.id===load.id+1)
-    line(ret,'return '+vmSlot(load));
-  if(depth||names.size>1||tables.size>64)return null;
+     ret.proto===trace?.root&&ret.x&&nodes[ret.x]?.frame===ret.frame){
+    const tree=vmOperand(nodes,last,ret.id,ret.x,ret.value);
+    const expression=formula(tree,ret,ret.host[5]);
+    if(expression){
+      line(ret,'return '+expression);
+      returned=true;
+    }
+  }
+  if(depth||names.size>1||tables.size>64||!outputCount&&!returned)return null;
+  const missingReturn=!returned&&(ret?.host?.[4]==='RETURN'&&ret.host[6]!==1||/^return\s+\S/.test(tail.code));
+  if(missingReturn)emitted.push({row:tail,text:'-- Return not recovered · observed '+
+    String(tail.code).replace(/[\r\n\u2028\u2029]/g,' ').slice(0,256)});
   const header=['-- VM projection · inferred from observed state changes'];
+  if(uncertain.size)header.push('-- Partial · '+uncertain.size+' operations use observed operands');
   for(const name of names)header.push('local '+name+' = ...');
   for(const t of tables)header.push('local t'+t+' = {}');
-  return {blocks:[{row:rows[0],text:header.join('\n')},...emitted]};
+  return {blocks:[{row:rows[0],text:header.join('\n')},...emitted],
+    partial:!!missingReturn||uncertain.size>0,returned,outputs:outputs.size,observedOperands:uncertain.size};
 }

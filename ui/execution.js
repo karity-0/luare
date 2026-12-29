@@ -46,17 +46,118 @@ function decodeExecution(rows) {
   const sampled=recognized&&!invalid && (data.clipped||data.covered<data.steps);
   return {ops,recognized,invalid,sampled,data};
 }
-function executionBlocks(rows, trace=false) {
+// Enrich the decoded copy only. A name belongs to a register lifetime,
+// and a logger event may replace an operation only at the same stack site.
+function detailBindings(rows,ops){
+  const functions=new Map(),stacks=new Map(),names=new Map(),merged=new Map(),calls=new Map();
+  let left=8192;
+  const valid=s=>typeof s==='string'&&/^[A-Za-z_]\w{0,63}$/.test(s);
+  const tail=rows.at(-1);
+  let ir=tail?.trace_ir;
+  // For long runs the local scopes can be in the primary archive only.
+  // Decode pages that contain a retained operation, never a retry's index.
+  if(!ir&&tail?.ir_index&&typeof openTraceIndex==='function'){
+    try{
+      const index=openTraceIndex(tail.ir_index),wanted=new Map();
+      for(const o of ops.slice(1)){
+        if(o.proto>index.root||o.pc<0||!['read','write','call','calc'].includes(o.kind))continue;
+        if(!wanted.has(o.proto))wanted.set(o.proto,new Set());
+        wanted.get(o.proto).add(o.pc);
+      }
+      const bodies=[];
+      let budget=32768;
+      for(const [id,pcs] of wanted){
+        if(bodies.length>=128||budget<=0)break;
+        const info=index.info(id);
+        if(info.localCount>512||!info.localCount)continue;
+        const locals=index.bindings(id).locals.map(([r,a,b,s])=>
+          [r,a,b,s?.length<=64&&s.every(x=>x<128)?String.fromCharCode(...s):'']);
+        const sites=[];
+        let end=-1;
+        for(const pc of [...pcs].sort((a,b)=>a-b)){
+          if(pc<end||pc>=info.words||budget<=0)continue;
+          const page=index.block(id,pc,false);
+          budget-=page.ops.length;
+          end=page.next??info.words;
+          for(const x of page.ops)if(pcs.has(x[0]))sites.push(x);
+        }
+        bodies.push({id,ops:sites,locals});
+      }
+      ir={functions:bodies};
+    }catch{/* Missing scope metadata leaves the original placeholders. */}
+  }
+  if(!Array.isArray(ir?.functions)||ir.functions.length>128)return {names,merged,calls};
+  for(const f of ir.functions){
+    if(!Array.isArray(f?.ops)||!Array.isArray(f.locals)||f.locals.length>512||(left-=f.ops.length)<0)break;
+    const sites=new Map(),slots=new Map();
+    for(const x of f.ops)if(Array.isArray(x)&&x.length===12&&x[2]>0)sites.set(x[0],x);
+    for(const l of f.locals)if(Array.isArray(l)&&valid(l[3])){
+      if(!slots.has(l[0]))slots.set(l[0],[]);
+      slots.get(l[0]).push(l);
+    }
+    functions.set(f.id,{sites,local:(r,pc)=>slots.get(r)?.find(l=>l[1]<=pc&&pc<l[2])});
+  }
+  for(const f of functions.values())for(const x of f.sites.values())if(x[4]==='CLOSURE'){
+    const name=f.local(x[5],x[1])?.[3];
+    if(name)calls.set('fn'+x[8],name);
+  }
+  for(const row of rows)if(row.stack_id&&row.frames?.length)stacks.set(row.stack_id,row.frames[0]);
+  const bound=new Map();
+  for(const o of ops.slice(1)){
+    const f=functions.get(o.proto),x=f?.sites.get(o.pc);
+    if(!x||x[11]!==o.line)continue;
+    const r=rows[o.before],frame=stacks.get(r?.stack_id);
+    const adjacent=r&&!r.external&&r.line===o.line&&r.thread===o.thread&&frame?.proto===o.proto&&
+      (frame.pc===o.pc||frame.pc===x[1]-1)&&!merged.has(r);
+    const key=l=>[o.thread,o.proto,o.depth,l[0],l[1]].join('/');
+    if(o.kind==='call'&&adjacent&&r.event==='call'&&o.name==='<native>'&&
+       o.want===1&&o.result?.[0]==='<object>'&&/^CALL(FB)?$/.test(x[4])){
+      const target=/^local ([A-Za-z_]\w*) = Instance\.new\(/.exec(r.code)?.[1];
+      const l=f.local(x[5],x[1]);
+      if(target&&l&&l[1]===x[1]&&x[2]===1){
+        bound.set(key(l),target);names.set(o.id,target);o.coalesced=true;
+        merged.set(r,r.code+'  -- '+l[3]+' · L'+o.line);
+      }
+    }
+    if((o.kind==='read'||o.kind==='write')&&/^(GET|SET)TABLE/.test(x[4])){
+      const l=f.local(x[6],o.pc);
+      if(l){
+        const object=bound.get(key(l));
+        if(['<table>','<object>'].includes(o.args?.[0]))o.receiver=object||l[3];
+        if(adjacent&&object&&o.args?.[1]===x[10]&&/^"[A-Za-z_]\w*"$/.test(x[10])){
+          const field=object+'.'+x[10].slice(1,-1);
+          if(o.kind==='write'&&r.event==='write'&&r.code.startsWith(field+' = ')){
+            const value=o.args[2],producer=ops[value];
+            const actual=typeof value==='number'?producer?.result?.[0]:value;
+            if(actual===r.code.slice(field.length+3)){
+              merged.set(r,r.code+(typeof value==='number'?'  -- from '+(names.get(value)||'v'+value):''));
+              o.coalesced=true;
+            }
+          }else if(o.kind==='read'&&r.event==='read'&&r.code==='do local _ = '+field+' end'){
+            o.receiver=object;o.readEvent=r;
+          }
+        }
+      }
+    }
+    if(['calc','read','call'].includes(o.kind)&&o.want===1&&o.result?.length===1&&!names.has(o.id)){
+      const dest=f.local(x[5],x[1]);
+      if(dest&&dest[1]===x[1]&&x[2]===1&&!/^v\d+$/.test(dest[3]))names.set(o.id,dest[3]);
+    }
+  }
+  return {names,merged,calls};
+}
+function executionBlocks(rows, trace=false, expand=false) {
   const blocks=[],nums=Number.isSafeInteger,matching=new Map(),packed=new Map();
   const single=s=>String(s).replace(/[\r\n\u2028\u2029]/g,' ');
   const {ops,recognized,invalid,sampled,data}=decodeExecution(rows);
   const push=(row,text)=>blocks.push({row,text});
   const metadata=o=>'#'+o.tick+' · T'+o.thread+' · d'+o.depth+' · ƒ'+o.proto+' pc '+o.pc+' · L'+o.line;
-  const val=v=>typeof v==='number'?'v'+v:!trace&&/^<[a-z]+(?::\d+)?>$/.test(v)?'unknown_'+v.slice(1,-1).replace(':','_'):v;
+  const bindings=trace?null:detailBindings(rows,ops);
+  const val=v=>typeof v==='number'?(bindings?.names.get(v)||'v'+v):!trace&&/^<[a-z]+(?::\d+)?>$/.test(v)?'unknown_'+v.slice(1,-1).replace(':','_'):v;
   const list=a=>a===null?'?':a.map(val).join(', ');
   const multi=o=>o.want===-1;
   const fmt=r=>r.length?r.join(', '):'no values';
-  const call=o=>o.name+'('+list(o.args)+')';
+  const call=o=>(bindings?.calls.get(o.name)||o.name)+'('+list(o.args)+')';
   const test=o=>o.name?o.args.map(val).join(' '+o.name+' '):list(o.args);
   const branch=o=>o.kind==='if'||o.kind==='loop';
   const same=(a,b)=>a.thread===b.thread&&a.proto===b.proto&&a.depth===b.depth;
@@ -86,14 +187,30 @@ function executionBlocks(rows, trace=false) {
   const region=new Map(), stack=[];
   // Fold by witnessed site and outcome, then walk producers backwards so a
   // retained expression can never reference a hidden intermediate.
-  const keep=new Set(), frequency=new Map();
+  const keep=new Set(), frequency=new Map(),lastHit=new Map(),outcome=new Map();
+  const dense=!trace&&!expand&&sampled&&ops.length>500;
   for(let i=1;i<ops.length;i++){
     const o=ops[i];
-    const key=[o.thread,o.proto,o.pc,o.kind,o.name,branch(o)?o.edge:''].join('/');
+    const site=[o.thread,o.depth,o.proto,o.pc,o.kind,o.name].join('/');
+    const key=site+'/'+(branch(o)?o.edge:'');
     const count=frequency.get(key)||0;frequency.set(key,count+1);
-    if(!sampled||trace||count<3||o.output||o.source||o.kind==='return'||o.kind==='call'&&o.result===null)
+    if(trace||expand||ops.length<64||count<(dense?1:3)||o.output||o.source||paired.has(i)||o.coalesced||
+       o.kind==='return'||!dense&&(['write','call'].includes(o.kind)||branch(o)&&outcome.get(site)!==o.edge))
       keep.add(i);
+    if(branch(o))outcome.set(site,o.edge);
+    lastHit.set(key,i);
   }
+  for(const id of lastHit.values())keep.add(id);
+  // Conditions not paired to an instruction still have independent PC and
+  // outcome evidence. Leave the first and last sample of each edge visible.
+  const foldedRows=new Set(),ends=new Map();
+  if(dense)for(const r of rows){
+    if(r.event!=='condition'||matching.has(r)||!nums(r.proto)||!nums(r.pc)||!nums(r.destination))continue;
+    const key=[r.thread,r.proto,r.pc,r.destination,r.result].join('/');
+    if(ends.has(key))foldedRows.add(r);
+    ends.set(key,r);
+  }
+  for(const r of ends.values())foldedRows.delete(r);
   for(let i=ops.length-1;i>0;i--)if(keep.has(i)){
     for(const a of ops[i].args||[])if(nums(a))keep.add(a);
     if(ops[i].source>0&&ops[i].source<i)keep.add(ops[i].source);
@@ -117,9 +234,12 @@ function executionBlocks(rows, trace=false) {
     else push(row,indent()+expression);
   }
   const folded=new Map();
-  let last=0, skipped=0;
+  let last=0, skipped=0,skipStart=0, writes=0, calls=0;
   function flush(){
-    if(skipped){push(rows[0],indent()+'-- '+skipped+' repeated operations · see Trace');skipped=0;}
+    if(!skipped)return;
+    push(rows[0],indent()+'-- '+skipped+' repeated operations · steps '+skipStart+'–'+last+
+      (writes?' · '+writes+' writes':'')+(calls?' · '+calls+' calls':'')+' · see Trace');
+    skipped=writes=calls=0;
   }
   function render(o){
     const {id,kind,name,args,want,result,edge,output}=o;
@@ -127,8 +247,16 @@ function executionBlocks(rows, trace=false) {
     if(sampled&&o.tick-last>256){
       flush();close();push(o.row,'-- … step '+o.tick.toLocaleString('en-US'));
     }
+    if(keep.has(id)&&skipped)flush();
     last=o.tick;
-    if(!keep.has(id)){skipped++;return;}
+    if(!keep.has(id)){
+      if(!skipped)skipStart=o.tick;
+      if(kind==='write')writes++;
+      if(kind==='call')calls++;
+      skipped++;return;
+    }
+    if(!trace&&o.coalesced)return;
+    if(!trace&&o.readEvent&&used.has(id))packed.set(o.readEvent.seq,o);
     if(!trace&&paired.has(id)){
       const expr=trustedOutput(o)?rows[o.output-1].code:call(o);
       if(o.source===id-1 && folded.has(o.source)){
@@ -169,9 +297,9 @@ function executionBlocks(rows, trace=false) {
     }else if(kind==='return'){
       expr='-- ƒ'+o.proto+' return'+(text?' '+text:' (no values)');
     }else if(kind==='write'){
-      expr='-- '+val(args?.[0])+'['+val(args?.[1])+'] = '+val(args?.[2]);
+      expr='-- '+(o.receiver||val(args?.[0]))+'['+val(args?.[1])+'] = '+val(args?.[2]);
     }else{
-      if(kind==='read')expr=val(args?.[0])+'['+val(args?.[1])+']';
+      if(kind==='read')expr=(o.receiver||val(args?.[0]))+'['+val(args?.[1])+']';
       if(kind==='calc')expr=args?.length===1?name+' '+text:(args||[]).map(val).join(' '+name+' ');
       if(kind==='call'){
         expr=output&&trustedOutput(o)?rows[output-1].code:call(o);
@@ -185,7 +313,7 @@ function executionBlocks(rows, trace=false) {
       if(Array.isArray(result)){
         if(want!==0){
           if(result.length){
-            const names=result.map((_,i)=>'v'+id+(i?'_'+(i+1):''));
+            const names=result.map((_,i)=>i?'v'+id+'_'+(i+1):val(id));
             expr='local '+names.join(', ')+' = '+expr;
           }
           suffix='  -- '+(multi(o)?'returns ':'')+fmt(result);
@@ -210,7 +338,7 @@ function executionBlocks(rows, trace=false) {
         '-- '+(trace?'Trace':'Detailed')+' · '+data.covered.toLocaleString('en-US')+' / '+data.steps.toLocaleString('en-US')+
         ' steps'+(sampled?' · sampled':'')+(data.clipped?' · capture limit':''));
     }
-    if(!trace&&(summaries.has(r.event)||matching.has(r)||packed.has(r.seq)||expanded.has(r.seq)))continue;
+    if(!trace&&(summaries.has(r.event)||matching.has(r)||packed.has(r.seq)||expanded.has(r.seq)||foldedRows.has(r)))continue;
     if(!trace&&r.event==='read'&&r.cached_value===true)continue;
     flush();
     if(j===rows.length-1)close();
@@ -219,9 +347,30 @@ function executionBlocks(rows, trace=false) {
       if(tail.length)push(r,'-- Last operations\n-- '+tail.join('\n-- '));
     }
     const tag=trace?'-- event '+r.seq+' · '+single(r.event)+' · T'+(r.thread??'?')+' · L'+r.line+'\n':'';
-    push(r,tag+indent()+r.code);
+    push(r,tag+indent()+(bindings?.merged.get(r)||r.code));
   }
-  return blocks;
+  if(trace||expand)return blocks;
+  if(foldedRows.size)blocks.splice(1,0,{row:rows[0],text:'-- '+foldedRows.size+' repeated condition samples folded · expand for all',folded:true});
+  // Consecutive identical visible prints share a count, never drop an
+  // intervening visible event or combine different threads/call sites.
+  const view=[];
+  for(let j=0;j<blocks.length;j++){
+    const b=blocks[j],r=b.row;
+    view.push(b);
+    if(r.event!=='output'||!nums(r.thread)||!nums(r.stack_id))continue;
+    let end=j+1;
+    while(end<blocks.length){
+      const next=blocks[end],q=next.row;
+      if(q.event!=='output'||q.thread!==r.thread||q.stack_id!==r.stack_id||q.line!==r.line||next.text!==b.text)break;
+      end++;
+    }
+    if(end-j>=4){
+      view[view.length-1]={...b,text:b.text+'  -- × '+(end-j)+' identical outputs · expand for all',folded:true};
+      j=end-1;
+    }else for(let at=j+1;at<end;at++)view.push(blocks[at]);
+    j=end-1;
+  }
+  return view;
 }
 
 if (typeof module === 'object' && module.exports) module.exports = {executionBlocks};

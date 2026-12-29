@@ -12,3 +12,26 @@
 #analysis-content>button:hover{background:#1a2532}
 #analysis-content>div{overflow-wrap:anywhere}
 #analysis-open{flex:none}
+.recovery{margin:16px 0;border:1px solid #343e4d;border-radius:8px;background:#0d1015}
+.recovery-title{display:flex;align-items:center;justify-content:space-between;padding:10px 12px 4px}
+.recovery-caption,.recovery details{padding:5px 12px 10px;color:#a6b3c9;font-size:12px}
+.recovery-list{border-block:1px solid #303946;max-height:45vh;overflow:auto}
+.recovery-line{display:grid;grid-template-columns:70px minmax(0,1fr) 86px;align-items:baseline;gap:6px;padding:3px 10px}
+.recovery-line:hover{background:#192230}
+.recovery-line>span,.recovery-line>button{font-size:11px;color:#93b6e2}
+.recovery-line>:last-child{text-align:right}
+.recovery-line button,.recovery-line code{background:none;border:none;text-align:left;height:auto;color:#d3def0;white-space:pre-wrap;overflow-wrap:anywhere;padding:0;font:13px/1.55 Consolas,monospace}
+.recovery-line button:hover{text-decoration:underline;color:#8ee2c2}
+.recovery-line select{display:block;max-width:100%;font-size:11px}
+.recovery-line:is([data-kind="STATIC"],[data-kind="MIXED"])>span:first-child{color:#edbe76}
+.recovery-warning,.recovery-line:is([data-kind="UNRESOLVED"],[data-kind="CONFLICTING"])>span:first-child{color:#ff9898}
+.recovery details{padding-block:10px}
+.recovery summary{cursor:pointer}
+.recovery-title{gap:8px;flex-wrap:wrap}
+.recovery-title input{min-width:0;max-width:100%;background:#111821;border:1px solid #43546b;border-radius:5px;padding:5px 8px;color:#d3def0}
+.recovery>pre,.recovery details pre{max-height:32vh;overflow:auto;padding-inline:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.recovery details summary{overflow-wrap:anywhere}
+.recovery>details+details{border-top:1px solid #25303d}
+.recovery-list button.branch-source{display:block;width:100%;height:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:none;text-align:left;border:0;color:#9bc6ed;padding:6px}
+.recovery-list button.branch-source:hover{background:#192230}
+@media(max-width:620px){.recovery-line{grid-template-columns:52px minmax(0,1fr) 60px;padding-inline:5px}}

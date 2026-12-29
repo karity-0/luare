@@ -4,6 +4,89 @@ const Analysis=(()=>{
   const count=v=>integer(v)&&v>=0;
   const address=(p,i)=>p+'/'+i;
   const list=v=>Array.isArray(v)?v:[];
+  // Dense source is split at AST statement boundaries. Luau numbers the
+  // nested functions in closing order. Require a complete matching tree
+  // before using that order, then align by opcode and *compiled* constants.
+  // A runtime number by itself is never a source anchor.
+  function compactHints(context,tail,index,hints){
+    const functions=context.functions||[],root=index?.root??tail.trace_ir?.root;
+    if(!count(root)||root!==functions.length||root>8192)return;
+    const statements=context.statements;
+    const ends=new Map(),owners=new Map();
+    for(const s of statements)if(s.functionBytes)ends.set(s.id,s.functionBytes[1]);
+    if(!functions.every(f=>ends.has(f.id))||new Set(ends.values()).size!==root)return;
+    [...functions].sort((a,b)=>ends.get(a.id)-ends.get(b.id)).forEach((f,i)=>owners.set(f.id,i));
+    owners.set('main',root);
+    const src=new Map(),sites=new Map();
+    const add=(map,key,val)=>{
+      if(!map.has(key))map.set(key,[]);
+      map.get(key).push(val);
+    };
+    const reverse={'<':'>','<=':'>=','>':'<','>=':'<=','==':'==','~=':'~='};
+    const signature=(op,n)=>op+':'+Number(n);
+    const cmp={JUMPIFNOTEQ:'==',JUMPIFEQ:'~=',JUMPIFNOTLE:'<=',JUMPIFNOTLT:'<',JUMPIFLE:'>',JUMPIFLT:'>='};
+    for(const [i,s] of statements.entries()){
+      if(!s.bytes||!owners.has(s.function)||s.text.length>1024)continue;
+      const prefix=owners.get(s.function)+'/'+s.line+'/';
+      const entry={s,n:i+1,span:s.conditions?.[0]?.bytes||s.bytes};
+      if(s.kind==='for'){add(src,prefix+'for',entry);continue;}
+      if(!['if','elseif','while'].includes(s.kind))continue;
+      const m=/^(?:if|elseif|while)\s*(.+?)\s*(?:then|do)$/.exec(s.text);
+      if(!m||/\b(?:and|or|not)\b|["'`]/.test(m[1]))continue;
+      const x=/^([^<>=~]+)(<=|>=|==|~=|<|>)([^<>=~]+)$/.exec(m[1]);
+      if(!x)continue;
+      const num=v=>/^-?(?:0[xX][a-fA-F0-9]+|\d+(?:\.\d+)?)$/.test(v.trim())&&Number.isFinite(Number(v));
+      const a=num(x[1]),b=num(x[3]);
+      if(a===b)continue;
+      add(src,prefix+(a?signature(reverse[x[2]],x[1]):signature(x[2],x[3])),entry);
+    }
+    let budget=160000;
+    const scan=(id,ops,prev)=>{
+      if(!count(id)||id>root)return;
+      for(const x of ops){
+        if(--budget<0)break;
+        if(!Array.isArray(x)||x.length!==12||!count(x[0])||!count(x[11])){prev=null;continue;}
+        const op=x[4],key=address(id,x[0]),prefix=id+'/'+x[11]+'/';
+        if(op==='FORNPREP'||op==='FORGPREP'||op==='FORGPREP_NEXT'||op==='FORGPREP_INEXT'){
+          add(sites,prefix+'for',{key,loop:address(id,x[0]+1+x[8]-(op==='FORNPREP'?1:0))});
+        }else if(typeof op==='string'&&Object.hasOwn(cmp,op)&&prev?.[1]===x[0]&&prev[11]===x[11]){
+          const value=prev[4]==='LOADK'?prev[10]:prev[4]==='LOADN'?prev[8]:null;
+          if(Number.isFinite(value)&&(prev[5]===x[5]||prev[5]===x[9])){
+            const relation=prev[5]===x[5]?reverse[cmp[op]]:cmp[op];
+            add(sites,prefix+signature(relation,value),{key});
+          }
+        }
+        prev=x;
+      }
+      return prev;
+    };
+    if(index){
+      for(const id of index.ids()){
+        if(budget<=0)break;
+        if(id>root||!index.info(id).observed)continue;
+        let pc=0,prev;
+        do{
+          const page=index.block(id,pc,false);
+          prev=scan(id,page.ops,prev);
+          pc=page.next;
+        }while(pc!==undefined&&budget>0);
+      }
+    }else{
+      const data=tail.static_ir?.root===root?tail.static_ir:tail.trace_ir;
+      for(const f of list(data?.functions).slice(0,128))scan(f?.id,list(f?.ops));
+    }
+    if(budget<0)return;
+    for(const [signature,keys] of sites){
+      const matches=src.get(signature);
+      if(!matches||keys.length!==matches.length)continue;
+      if(keys.length>1&&!index&&!tail.static_ir)continue;
+      keys.forEach(({key,loop},i)=>{
+        const hint={...matches[i],method:loop?'loop scope':'comparison operand'};
+        hints.set(key,hint);
+        if(loop)hints.set(loop,hint);
+      });
+    }
+  }
   const ops=new Set(('LOADNIL LOADN LOADB MOVE GETUPVAL SETUPVAL GETTABLE SETTABLE GETTABLEN SETTABLEN '+
     'ADD SUB MUL DIV IDIV POW MOD MINUS LENGTH NOT CONCAT AND OR CALL CALLFB RETURN GETVARARGS CAPTURE '+
     'CLOSEUPVALS NEWTABLE DUPTABLE SETLIST JUMP JUMPBACK JUMPIF JUMPIFNOT JUMPIFEQ JUMPIFNOTEQ '+
@@ -78,6 +161,89 @@ const Analysis=(()=>{
     if(actual.length>reference.length)differences.push({kind:'extra events',i:reference.length});
     return differences;
   }
+  // Compare only facts established independently by the operation tape.
+  // A matching sample is evidence for that execution, never equivalence.
+  // Only literal print/warn arguments and a witnessed top-frame return
+  // belong to this one-run projection. Never execute imported event text.
+  function observedResult(rows,execution,runtime){
+    const end=rows.at(-1),last=execution?.at(-1);
+    if(end?.event!=='return'||end.summary_partial||rows[0]?.event!=='start')return null;
+    const token=/(?:true|false|nil|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?|"(?:[^"\\\x00-\x1f\u2028\u2029]|\\(?:[nrt"\\]|\d{3}))*")/y;
+    function literals(text){
+      const args=[];
+      let i=0;
+      while(i<text.length){
+        token.lastIndex=i;
+        const m=token.exec(text);
+        if(!m||args.length>=64||m[0].length>2048)return null;
+        args.push(m[0]);i=token.lastIndex;
+        if(i===text.length)break;
+        if(text.slice(i,i+2)!==', '||i+2>=text.length)return null;
+        i+=2;
+      }
+      return args;
+    }
+    let remaining=64000,other=0;
+    const lines=[];
+    for(const r of rows){
+      if(r.event!=='output'){
+        if(['blocked','call','write','read','table_write','task_schedule','source_load','dump','protected_error','raised'].includes(r.event))other++;
+        continue;
+      }
+      if(r.clipped||r.sample_limit||typeof r.code!=='string'||(remaining-=r.code.length)<0||lines.length>=512)return null;
+      const match=/^(print|warn)\((.*)\)$/.exec(r.code);
+      if(!match)return null;
+      const args=literals(match[2]);
+      if(!args)return null;
+      lines.push({seq:r.seq,text:match[1]+'('+args.join(', ')+')'});
+    }
+    let result=null;
+    if(runtime==='lua53'&&end.return_count===0)result=[];
+    if(last?.kind==='return'&&last.depth===1&&last.thread===1&&last.tick===end.detail_trace?.steps&&
+       last.args.length<13&&(end.trace_ir?.root==null||last.proto===end.trace_ir.root)){
+      const args=last.args.map(a=>typeof a==='number'?execution[a]?.result?.[0]:a);
+      if(args.every(v=>typeof v==='string'&&literals(v)?.length===1))result=args;
+    }
+    if(!lines.length&&(!result||!result.length))return null;
+    return {lines,result,other};
+  }
+
+  function checkRecovery(ir,execution){
+    const conflicts=[],returns=new Map();
+    let checked=0;
+    function scan(body){
+      for(const s of body){
+        if(s.kind==='return')returns.set(address(s.site.proto,s.site.pc),s);
+        if(s.body)scan(s.body);
+        if(s.other)scan(s.other);
+      }
+    }
+    scan(ir.root.body);
+    for(const v of ir.values)if(v.kind==='function')scan(v.body);
+    for(const o of execution?.slice(1)||[]){
+      if(o.kind!=='return'||!o.args||o.args.length>=13)continue;
+      const s=returns.get(address(o.proto,o.pc));
+      if(!s)continue;
+      const last=s.args.at(-1);
+      if(last&&!last.single&&['varargs','call'].includes(last.kind))continue;
+      checked++;
+      const mismatch=message=>{
+        if(conflicts.length<32)conflicts.push({proto:o.proto,pc:o.pc,tick:o.tick,message});
+      };
+      if(s.args.length!==o.args.length){
+        mismatch('Expected '+s.args.length+' return values, observed '+o.args.length);
+        continue;
+      }
+      s.args.forEach((v,i)=>{
+        if(v.kind!=='literal')return;
+        const arg=o.args[i],value=typeof arg==='number'?execution[arg]?.result?.[0]:arg;
+        if(typeof value!=='string'||! /^(true|false|nil|-?\d+)$/.test(value))return;
+        if(typeof v.value==='number'&&Number(value)===v.value)return;
+        if(String(v.value)!==value)mismatch('Return '+(i+1)+' · expected '+v.value+', observed '+value);
+      });
+    }
+    return {checked,conflicts};
+  }
   function inspect(rows,context=null,index=1){
     const head=rows[0]||{},tail=rows.at(-1)||{},session=context?.session||'import';
     const run=session+'/'+index, runtime=head.runtime||(/^-- Lua 5\.3/.test(head.code)?'lua53':
@@ -102,20 +268,71 @@ const Analysis=(()=>{
       if(!blocks[s.block])blocks[s.block]={visited:false,steps:0,sites:[],partial:false};
     }
     const validLine=l=>integer(l)&&l>0&&(!linked||l<=context.source.lines);
-    const location=(line,branch=false)=>{
+    // Match sites in instruction order within one function. There may be
+    // several independent conditions on one physical line. Equal numbers
+    // of AST guards and bytecode tests allow an ordered match.
+    const siteHints=new Map(),opBySite=new Map(),groups=new Map();
+    const dense=linked&&statements.length>64&&[...byLine.values()].some(a=>a.length>32);
+    let primaryIndex;
+    if(dense){
+      try{
+        if(tail.ir_index)primaryIndex=openTraceIndex(tail.ir_index);
+        compactHints(context,tail,primaryIndex,siteHints);
+      }catch{siteHints.clear();}
+    }
+    let hintBudget=8192;
+    if(linked)for(const f of list(tail.trace_ir?.functions).slice(0,128)){
+      if(!count(f?.id))continue;
+      for(const x of list(f.ops)){
+        if(--hintBudget<0)break;
+        if(!Array.isArray(x)||!x[2]||typeof x[4]!=='string')continue;
+        const key=address(f.id,x[0]),op=x[4];
+        opBySite.set(key,x);
+      if(dense||!/^(JUMPIF|FOR.*PREP)/.test(op))continue;
+        const group=f.id+'/'+x[11]+'/'+(op.startsWith('FOR')?'for':'condition');
+        if(!groups.has(group))groups.set(group,[]);
+        groups.get(group).push(key);
+      }
+    }
+    let matchBudget=100000;
+    for(const [group,keys] of groups){
+      const [proto,line,family]=group.split('/');
+      const entries=byLine.get(Number(line))||[];
+      if((matchBudget-=entries.length)<0)break;
+      const matches=entries.flatMap(p=>list(p.s.conditions).filter(c=>c.family===family).map(c=>({...p,span:c.bytes})));
+      // Nested comparisons produce their result before the parent test.
+      matches.sort((a,b)=>a.span[1]-b.span[1]||b.span[0]-a.span[0]);
+      if(keys.length===matches.length)keys.forEach((key,i)=>siteHints.set(key,matches[i]));
+      if(family==='for')for(const key of keys){
+        const x=opBySite.get(key),end=x[0]+1+x[8]-(x[4]==='FORNPREP'?1:0);
+        const loop=address(proto,end);
+        if(siteHints.has(key)&&opBySite.get(loop)?.[4]?.endsWith('LOOP'))siteHints.set(loop,siteHints.get(key));
+      }
+    }
+    const location=(line,branch=false,key=null)=>{
       const same=byLine.get(line);
       if(!same)return null;
+      const hint=siteHints.get(key);
+      if(hint?.s.line===line)return hint;
       if(same.length===1&&!branch)return same[0];
       if(!branch)return null;
-      const matches=same.filter(x=>['if','elseif','while','for','until'].includes(x.s.kind));
+      if(dense&&same.length>32)return null;
+      if((matchBudget-=same.length)<0)return null;
+      const op=opBySite.get(key)?.[4]||'';
+      const matches=same.filter(x=>op.startsWith('FOR')?x.s.kind==='for':
+        op==='JUMPBACK'?['while','until'].includes(x.s.kind):
+        ['if','elseif','while','until'].includes(x.s.kind)||(!op&&x.s.kind==='for')||
+        list(x.s.conditions).some(c=>c.family==='condition'));
       return matches.length===1?matches[0]:null;
     };
     function site(r){
       if(!count(r.proto)||!count(r.pc)){diagnostic('invalid PC',r.seq);return null;}
       const key=address(r.proto,r.pc);
       if(!bySite.has(key)){
-        const match=location(r.line,true);
+        const match=location(r.line,true,key);
         const s={id:run+'/'+key,key,line:r.line,sid:match?.s.id??null,number:match?.n,
+          bytes:match?.span||match?.s.bytes||null,method:match?.method,
+          candidates:match?[]:(byLine.get(r.line)||[]).slice(0,12).map(x=>x.s.id),
           samples:0,total:null,omitted:null,jumps:0,passes:0,unknown:0,observed:[],sampled:false,
           jumpSamples:0,passSamples:0,possible:[],evidence:['OBSERVED']};
         bySite.set(key,s);sites.push(s);
@@ -256,7 +473,7 @@ const Analysis=(()=>{
     if(head.exploration_stop)diagnostic('exploration stopped',null,head.exploration_stop);
     const stages={analysis:'observed',ir:'absent',static:'absent',vm:'absent',render:'unavailable',
       syntax:'not tested',behavior:'not tested'};
-    let render=null,staticOK=null,definitions=null,segments=null;
+    let render=null,staticOK=null,definitions=null,segments=null,parts=null,recoveryData=null,checks=null;
     if(tail.static_ir){
       try{validate(tail.static_ir,linked?context:null,null,head.run_id);staticOK=tail.static_ir;stages.static='validated';}
       catch(e){diagnostic('static IR',null,e.message);stages.static='invalid';}
@@ -273,7 +490,8 @@ const Analysis=(()=>{
           if(!combined){conflict('static instruction conflict',null,'layout or binding mismatch');staticOK=null;}
         }
         stages.ir='validated';
-        definitions=traceDefinitions(combined||tail.trace_ir);
+        recoveryData=combined||tail.trace_ir;
+        definitions=traceDefinitions(recoveryData);
         if(tail.event==='return'){
           let ir;
           if(combined){
@@ -284,19 +502,27 @@ const Analysis=(()=>{
           const optimized=optimizeTraceIR(ir);
           stages.optimization=optimized.stats;
           const blocks=renderTraceIR(optimized,rows);
+          checks=checkRecovery(optimized,execution);
+          for(const issue of checks.conflicts)diagnostic('return conflict',null,
+            'ƒ'+issue.proto+' PC '+issue.pc+' · '+issue.message,'CONFLICTING');
           if(combined&&blocks.some(b=>b.origin!=='inferred'||b.text.includes('-- static, not observed'))){
             stages.coverage='includes static paths';
             diagnostic('static paths',null,'unobserved statements marked inline');
           }
           if(!blocks.length)throw Error('no statements');
           render={blocks,holes:ir.holes,structures:ir.structures};
-          stages.render='candidate';
+          stages.render=checks.conflicts.length?'conflicting':'candidate';
           if(ir.holes)diagnostic('unobserved regions',null,ir.holes);
         }else diagnostic('incomplete trace IR');
       }catch(e){
         stages.render='failed';
         if(stages.ir==='generated'||e.message==='Undefined register')stages.ir='invalid';
-        diagnostic('trace IR',null,e.message);
+        diagnostic('trace IR',null,e.message+(e.site?' · ƒ'+e.site.proto+' PC '+e.site.pc:''),
+          e.conflict?'CONFLICTING':'UNRESOLVED');
+      }
+      if(!render&&recoveryData){
+        parts=recoverTraceParts(recoveryData,rows,recoveryData!==tail.trace_ir);
+        if(parts.pieces.length)stages.render='partial';
       }
     }
     if(!tail.trace_ir&&(tail.ir_windows||tail.prior_windows)){
@@ -312,17 +538,34 @@ const Analysis=(()=>{
           summary.pages+' pages, '+summary.evictions+' evictions');
       }catch(e){stages.ir='invalid';diagnostic('IR windows',null,e.message);}
     }
-    let indexIR=null;
+    let indexIR=null,priorParts=null;
     if(tail.prior_index_omitted)diagnostic('separate index omitted',null,tail.prior_index_omitted);
     if(tail.ir_index_omitted)diagnostic('instruction index omitted',null,tail.ir_index_omitted);
     if(!invalidRun&&(tail.ir_index||tail.prior_index)){
       try{
         const prior=!tail.ir_index;
-        const archive=openTraceIndex(tail.ir_index||tail.prior_index);
+        const archive=primaryIndex||openTraceIndex(tail.ir_index||tail.prior_index);
         if(segments&&segments.prior===prior&&segments.root!==archive.root)throw Error('root mismatch');
         indexIR={...archive,prior};
         if(!prior||!tail.trace_ir&&!tail.ir_windows)stages.ir=prior?'separate index':'indexed';
         if(archive.opaque)diagnostic('opaque constants',null,archive.opaque);
+        if(prior&&!tail.trace_ir){
+          const preview=liftArchive(archive,rows);
+          priorParts=preview.procedures||[];
+          if(preview.blocks.length)priorParts.unshift({proto:archive.root,text:preview.blocks.map(b=>b.text).join('\n')});
+        }else if(!prior&&!tail.trace_ir){
+          const lifted=liftArchive(archive,rows);
+          if(!lifted.partial&&tail.event==='return'){
+            render=lifted;stages.render='candidate';stages.archiveFunctions=lifted.functions;
+            if(render.blocks.some(b=>b.origin!=='inferred'))stages.coverage='includes static paths';
+          }else{
+            const pieces=lifted.procedures||[];
+            if(lifted.blocks.length)pieces.unshift({proto:archive.root,text:lifted.blocks.map(b=>b.text).join('\n')});
+            const reason=lifted.reason||'incomplete run';
+            if(pieces.length){parts={pieces,failures:[{proto:archive.root,reason}]};stages.render='partial';}
+            diagnostic('archive recovery',null,reason);
+          }
+        }
       }catch(e){diagnostic('instruction index',null,e.message);}
     }
     if(execution&&!invalidRun){
@@ -383,9 +626,54 @@ const Analysis=(()=>{
       diagnostic('trace IR unavailable');
     const partial=diagnostics.length>0;
     stages.analysis=partial?'partial':'observed';
-    const mapped=render?.blocks.map((b,i)=>({output:i+1,line:b.row?.line,sid:location(b.row?.line)?.s.id??null,
-      type:b.origin==='static'?'STATIC':'INFERRED'}))||[];
-    return {run,runtime,linked,partial,stages,diagnostics,evidence,order,visits,detailOrder,sites,blocks,render,definitions,segments,indexIR,related,mapped,
+    const observedOps=new Map();
+    for(const op of execution?.slice(1)||[]){
+      const key=address(op.proto,op.pc);
+      if(!observedOps.has(key))observedOps.set(key,op);
+    }
+    const sourceByFunction=new Map();
+    if(linked&&recoveryData){
+      for(const f of recoveryData.functions)for(const x of f.ops)if(x[4]==='CLOSURE'){
+        const same=byLine.get(x[11])||[];
+        if((matchBudget-=same.length)<0)break;
+        const choices=same.filter(v=>v.s.functionBytes);
+        if(choices.length===1)sourceByFunction.set(x[8],choices[0].s.id);
+      }
+    }
+    const mapped=render?.blocks.map((b,i)=>{
+      const line=b.row?.line,key=address(b.proto,b.pc),all=byLine.get(line)||[];
+      let p=location(line),candidates=all;
+      const text=b.text.trim().replace(/ -- (static, not observed|includes an unobserved expression)$/,'');
+      const head=text.split(/\s+/)[0],owner=sourceByFunction.get(b.proto);
+      if(head==='return'&&all.length&&(matchBudget-=all.length)>0){
+        const matches=all.flatMap(entry=>list(entry.s.members)
+          .filter(m=>m.kind==='return_statement'&&(owner?m.owner===owner:
+            b.proto===recoveryData?.root?!m.owner:true))
+          .map(m=>({...entry,span:m.bytes})));
+        if(matches.length===1)p=matches[0];
+      }
+      if(!p&&all.length&&(matchBudget-=all.length)>0){
+        const compact=t=>t.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\s+/g,m=>m.trim()?m:'');
+        const same=all.filter(x=>compact(x.s.text)===compact(text));
+        const binding=/^(?:local\s+)?(?:function\s+)?([a-zA-Z_]\w*)\s*[,=(.\[]/.exec(text);
+        const roles=all.filter(({s})=>head==='return'?/^return\b/.test(s.text)&&(!owner||s.owner===owner):
+          head==='break'?s.text==='break':head===s.kind&&head!=='stmt'||
+          binding&&compact(s.text).replace(/^local(function)?/,'').startsWith(binding[1])&&
+            !/\w/.test(compact(s.text).replace(/^local(function)?/,'')[binding[1].length]||''));
+        candidates=same.length?same:roles.length?roles:all;
+        p=candidates.length===1?candidates[0]:null;
+        if(!p&&!['end','else'].includes(head))p=siteHints.get(key);
+      }
+      const operation=observedOps.get(key);
+      const issue=checks?.conflicts.find(x=>x.proto===b.proto&&x.pc===b.pc);
+      return {output:i+1,line,sid:p?.s.id??null,bytes:p?.span||p?.s.bytes||null,
+        candidates:p?[]:candidates.slice(0,12).map(x=>x.s.id),proto:b.proto,pc:b.pc,
+        tick:operation?.tick,hits:b.hits,issue:issue?.message,
+        type:issue?'CONFLICTING':b.origin==='static'?'STATIC':b.origin==='mixed'?'MIXED':
+          text.startsWith('-- not observed')?'UNRESOLVED':'INFERRED'};
+    })||[];
+    const recorded=!invalidRun&&!render?observedResult(rows,execution,runtime):null;
+    return {run,runtime,linked,partial,stages,diagnostics,evidence,order,visits,detailOrder,sites,blocks,render,definitions,segments,indexIR,related,mapped,parts,priorParts,checks,observedResult:recorded,
       status:tail.event,stop:tail.exploration?.stop,engine:head.engine_version||'unknown',
       settings:{isolation:head.isolation,optimization:head.optimization,seed:head.replay_seed,
         effects:head.effects_only,compact:head.compact,mode:head.capture_mode},

@@ -164,6 +164,13 @@ def main(native_trace=False):
     thread.start()
     try:
         cases={"native-control":'local function run(n)\n    if n<2 then\n        print("small")\n    elseif n==2 then\n        print("two")\n    else\n        print("large")\n    end\n    print("done")\nend\nfor i=1,3 do run(i) end\nlocal j=0\nwhile j<3 do\n    j+=1\n    print(j)\nend\nrepeat\n    j-=1\n    print(j)\nuntil j==0\nprint("end")\nlocal a,b=false,true\nif a or b then print("either") end\nif b and a then print("both") else print("single") end\nlocal p=Instance.new("Part")\nif p:IsA("BasePart") then print("base") end\nfor i=3,1,-1 do p.Reflectance=i print(i) end\nlocal k=3\nwhile k>0 do print(k) k-=1 end',"native-path":'local n=4\nif n<5 then print("chosen") else print("other") end\nlocal p=Instance.new("Part")\nlocal m=p.Mass\nif m>0 then print("mass") end\nlocal b=p.Mass\nb=n\nif b>0 then print("near") end',"native-linked":'local p=Instance.new("Part")\np.BrickColor=BrickColor.Red()\nprint(p.Color)',"native-geometry":'local p=Instance.new("Part",workspace)\np.CFrame=CFrame.new(2,3,4)*CFrame.Angles(0,1,0)\nprint(p.CFrame.Position)\nlocal a=Vector3.new(3,4,0)\nprint(a:Dot(a))\np.Size=Vector3.new(1,2,3)\np.CustomPhysicalProperties=PhysicalProperties.new(2,0,0)\nprint(p.Mass)\nRandom.new(-3.75)\nRandom.new()\nRandom.new(123):Shuffle({4,4,4})\ncoroutine.resume(coroutine.create(function() error("nested failure") end))',"native-summary":NATIVE_SOURCE,"native-flow":NATIVE_SOURCE,"native-limit":NATIVE_LIMIT_SOURCE} if native_trace else SOURCES
+        if native_trace:
+            cases["native-fragments"] = 'local x=4\nlocal total=x*7\nprint(total)\nerror("stop",0)'
+            cases["native-dense"] = ('local function choose(x) ' +
+                ' '.join(f'if x<{i} then x=x+1 end' for i in range(200)) +
+                ' return x end print(choose(10))')
+            cases["native-recovery"] = ("local x=5\nlocal y=if x>0 then x*3 else x-4\n"
+                                        "local s=0\nfor i=1,100 do s+=i*y end\nprint(s)\nreturn s")
         for name, source in cases.items():
             if name == "methods" and not luau_backend.executable().is_file():
                 print("Skipping method map (native Luau inspector unavailable)")
@@ -175,7 +182,7 @@ def main(native_trace=False):
             if native_trace:
                 # No file input goes to the VM, including the displayed workspace file.
                 trace=luau_backend.collect(source.encode("utf-8"),"trace",summary=name!="native-flow")
-                if trace["exit"]!=(3 if name=="native-limit" else 0):
+                if trace["exit"]!={"native-limit":3,"native-fragments":1}.get(name,0):
                     raise AssertionError("Native fixture failed")
                 if name=="native-limit":
                     # Synthetic fields for imported Linux reports in the Windows browser test.

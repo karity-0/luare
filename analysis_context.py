@@ -62,6 +62,8 @@ def snapshot(data, statements=None, cfg=None, metadata=None, *, version=1):
             functions.append(dict(id=st.sid, parent=item['function'], line=n,
                                   name=flow.extract_function_name(st.text),end=statements[frame['end']].src_line))
             scopes.append((frame['end'],st.sid))
+    from luau_syntax import attach_ranges
+    attach_ranges(data, items)
     return dict(schema=1, engine=VERSION, session=uuid.uuid4().hex,
                 source=dict(hash=digest(text.encode()),raw=digest(data),version=version,
                             lines=len(lines),bytes=len(data),normalization='UTF-8 no BOM, LF'),

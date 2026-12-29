@@ -9,6 +9,9 @@ function make(ops,locals=[]){
   return {version:1,root:0,functions:[{id:0,params:0,vararg:false,up:[],ops,locals}]};
 }
 const show=ir=>renderTraceIR(ir,rows).map(b=>b.text).join('\n');
+const varargTable=make([[0,1,0,-1],op(1,'GETVARARGS',0,2),op(2,'GETTABLEN',1,0,0),op(3,'RETURN',1,2)]);
+varargTable.functions[0].vararg=true;
+assert.equal(show(liftTraceIR(varargTable)),'return (...)[1]');
 const raw=make([op(0,'LOADK',0,0,0,7),op(1,'LOADK',1,0,0,9),
   op(2,'MOVE',2,1),op(3,'MOVE',1,0),op(4,'MOVE',0,2),op(5,'RETURN',0,3)],
   [[0,2,6,'a'],[1,2,6,'b']]);
@@ -16,6 +19,37 @@ assert.match(show(liftTraceIR(raw)),/a, b = b, a/);
 const graph=traceDefinitions(raw);
 assert.deepEqual(Array.from(graph.nodes[5].inputs,x=>x.from),[4,3]);
 assert.equal(graph.nodes[2].inputs[0].from,1);
+// A join carries both definitions and retains identity up to the return.
+const fork=make([op(0,'GETVARARGS',0,2),op(1,'JUMPIFNOT',0,0,0,null,2),
+  op(2,'LOADK',1,0,0,3),op(3,'JUMP',0,0,0,null,1),op(4,'LOADNIL',1),
+  op(5,'RETURN',1,2)],[[0,1,6,'x'],[1,5,6,'answer']]);
+const branchDefs=traceDefinitions(fork);
+assert.deepEqual([...branchDefs.merges[0].sources].sort(),[2,4]);
+assert.ok(branchDefs.slices[0].dependencies.includes(2)&&branchDefs.slices[0].dependencies.includes(4));
+assert.match(show(liftTraceIR(fork)),/local answer = if x then 3 else nil\nreturn answer/);
+const carried=traceDefinitions(make([op(0,'LOADN',0),op(1,'ADDK',0,0,0,1),
+  op(2,'JUMPIF',0,0,0,null,-2),op(3,'RETURN',0,2)]));
+assert.ok(carried.merges.some(m=>m.loop&&m.sources.length===2));
+const one=make([op(0,'LOADK',0,0,0,3),op(1,'RETURN',0,2)]);
+function observed(args){
+  return Analysis.inspect([rows[0],{...rows[1],trace_ir:one,detail_trace:{version:1,steps:2,covered:2,
+    ops:[[2,1,1,1,0,1,1,'return','',args,0,null,-1,0,0]]}}]);
+}
+assert.equal(observed(['3']).checks.checked,1);
+for(const args of [[],['3','nil'],['4']]){
+  const conflict=observed(args);
+  assert.equal(conflict.stages.render,'conflicting');
+  assert.equal(conflict.mapped[0].type,'CONFLICTING');
+  assert.ok(conflict.diagnostics.some(d=>d.type==='CONFLICTING'));
+}
+const incomplete=make([op(0,'LOADK',0,0,0,7),op(1,'ADD',1,0,7),op(2,'RETURN',1,2)],
+  [[0,1,3,'initial']]);
+const preview=Analysis.inspect([rows[0],{...rows[1],trace_ir:incomplete}]);
+assert.equal(preview.render,null);
+assert.equal(preview.stages.render,'partial');
+assert.equal(preview.parts.pieces[0].text,'local initial = 7');
+assert.equal(preview.parts.failures[0].pc,1);
+assert.ok(preview.definitions.unresolved.length);
 const alt=structuredClone(raw);
 for(const x of alt.functions[0].ops)x[2]=0;
 assert.ok(joinTracePlan(raw,alt));

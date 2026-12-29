@@ -16,6 +16,18 @@ For example, `table.pack(print("hello"))` prints once and forwards zero values. 
 
 **Sampled** means the step count exceeds the capture window. Detailed folds repeated sites. Trace shows the retained samples and events, including gaps between windows. Optimized runs can skip instructions. Lua 5.3 and older logs without expression data use their recorded events. Generated statements can include placeholder names and comments. Use the original source for editing.
 
+**Expand repeats** reveals the retained steps behind a folded Detailed view. Folding also applies to complete runs. Clean can group consecutive numeric writes to one property into a loop over the recorded values. Use Trace to check their original order.
+
+## Reviewing a reconstruction
+
+In **Logger → Analysis → Combined**, select a linked line to open its source or choose **Step** to inspect the matching operation in Trace. A selector lists possible source statements when the location is ambiguous. Expand **Data flow** to follow returns, calls and global writes back to the definitions they use. A join can have several incoming definitions, including a value from the previous loop iteration.
+
+**Inferred** marks a reconstruction from recorded instructions. **Static** marks an unobserved instruction and **Mixed** marks a line that includes an unobserved expression. Filter by label to inspect missing or conflicting evidence. Return checks compare recorded counts and simple literals where possible. They do not execute the candidate. Partial fragments can omit control flow or entire functions. A VM projection describes the observed guest calculation and can leave returns unresolved.
+
+On dense input, open **inferred branch links** and search by PC or condition. Use the fragment filter to find a function or expression. A full instruction range can depend on captured variables. Fragments from a separate worker stay in their own section. **Observed result** lists literal output and any known top-level return from one run. It omits input logic and other events.
+
+![Combined view with a mixed conditional expression and links to captured steps](recovery.png)
+
 ## Execution and limits
 
 Opening a file, checking syntax or importing JSONL does not run the script. **Run trace** executes the current snapshot. Use **Isolated · Luau** or **Isolated · Lua 5.3** for external inputs. Trusted modes and the debugger run with local permissions.

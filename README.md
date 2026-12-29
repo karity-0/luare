@@ -74,6 +74,7 @@ The policy applies to the worker. Local plugins and the desktop app run with you
 ## Tools
 
 - [Trace guide](docs/traces.md) covers branches, limits, replay and the optional Lua debugger.
+- [Recovery comparison (한국어)](docs/recovery-quality.md) includes the Luau replay results, confidence labels, and reproduction steps.
 - [Discord bot](discord-bot/README.md) posts observed code in the requesting channel. Use `/luare trace` with `output:full` to include JSONL and HTML in a ZIP.
 - [Plugins](plugins/README.md) includes the bundled Lua source transforms.
 - [Logger reference](logger/README.md) covers native commands, resource limits and event fields.

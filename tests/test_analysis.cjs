@@ -22,6 +22,25 @@ assert.equal(result.blocks.A.visited,true);
 assert.equal(result.blocks.C.visited,false);
 assert.equal(result.partial,true);
 assert.equal(result.stages.behavior,'not tested');
+// A dense line must resolve by compiler operands, not by the sampled value.
+const packed={...ctx,functions:[],statements:Array.from({length:90},(_,i)=>({
+  id:'g'+i,block:'g'+i,kind:'if',function:'main',line:1,text:'if n < '+i+' then',
+  bytes:[i*20,i*20+14],conditions:[{bytes:[i*20+3,i*20+9],family:'condition'}]
+}))};
+const packedIR={version:1,root:0,functions:[{id:0,params:0,vararg:false,locals:[],up:[],ops:[
+  [0,1,1,1,'LOADK',1,0,0,0,0,37,1],[1,3,1,1,'JUMPIFNOTLT',0,0,0,2,1,null,1],
+  [3,4,1,1,'RETURN',0,1,0,0,0,null,1],[4,5,1,1,'RETURN',0,1,0,0,0,null,1]]}]};
+const packedRows=[start,{...cond,pc:1,proto:0,fallthrough:3,target:4,destination:3},
+  {...end,seq:3,trace_ir:packedIR}];
+assert.equal(inspect(packedRows,packed).sites[0].sid,'g37');
+packed.statements[15].text='if n < 37 then';
+assert.equal(inspect(packedRows,packed).sites[0].sid,null);
+const recorded=code=>inspect([start,{seq:2,event:'output',code,line:1},{...end,seq:3}],ctx);
+assert.equal(recorded('print("done", nil)').observedResult.lines[0].text,'print("done", nil)');
+assert.equal(recorded('print("done")').render,null);
+assert.equal(recorded('print("a");run()').observedResult,null);
+assert.equal(recorded('warn(fn())').observedResult,null);
+assert.equal(recorded('print(false)').observedResult.result,null);
 const change=(row,values)=>a.map(x=>x===row?{...x,...values}:x);
 for(const [events,reason] of [
   [change(start,{source_sha256:'2'.repeat(64)}),'source mismatch'],

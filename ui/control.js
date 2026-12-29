@@ -7,6 +7,7 @@ function readableTrace(rows, ranges, source=rows, nested=false){
   const uses=new Map(), blocks=[];
   const ctor=/^local ([A-Za-z_]\w*) = ((?:Vector[23]\.new|UDim2?\.(?:new|fromScale|fromOffset)|Color3\.(?:new|fromRGB|fromHSV)|CFrame\.(?:new|Angles)|BrickColor\.new|TweenInfo\.new)\([A-Za-z0-9_., +\-]*\))$/;
   const write=/^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+) = ([A-Za-z_]\w*)$/;
+  const numericWrite=/^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+) = (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/;
   const read=/^do local _ = ([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.([A-Za-z_]\w*) end$/;
   const call=/^(?:local [A-Za-z_]\w* = )?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)[:.]([A-Za-z_]\w*)\(/;
   const isa=/^([A-Za-z_]\w*):IsA\("([A-Za-z_]\w*)"\) -- (true|false)(?: \(modeled hierarchy\))?$/;
@@ -66,7 +67,25 @@ function readableTrace(rows, ranges, source=rows, nested=false){
       const invoke=lookup && next.event==='call' && call.exec(next.code);
       const value=first.event==='call' && ctor.exec(first.code);
       const assign=value && next.event==='write' && write.exec(next.code);
-      if(invoke && lookup[1]===invoke[1] && lookup[2]===invoke[2]){
+      const series=first.event==='write'&&first.stack_id&&numericWrite.exec(first.code);
+      if(series&&!/^(?:_|observedValue|ipairs)\./.test(series[1])){
+        // Display every recorded value, including repeats. No inferred
+        // increment, intermediate value or loop count is synthesized.
+        const values=[series[2]];
+        for(let j=i+1;j<rows.length&&values.length<24;j++){
+          const r=rows[j];
+          if(!adjacent(first,r)||r.event!=='write'||r.line!==first.line||
+              r.stack_id!==first.stack_id||r.seq!==first.seq+values.length)break;
+          const m=numericWrite.exec(r.code);
+          if(!m||m[1]!==series[1])break;
+          values.push(m[2]);
+        }
+        if(values.length>=5){
+          end=i+values.length-1;
+          text='for _, observedValue in ipairs({'+values.join(', ')+'}) do  -- '+values.length+
+            ' recorded writes\n    '+series[1]+' = observedValue\nend';
+        }
+      }else if(invoke && lookup[1]===invoke[1] && lookup[2]===invoke[2]){
         row=next; text=row.code; ++end;
       }else if(assign && value[1]===assign[2] && uses.get(value[1])===2){
         row=next; text=assign[1]+' = '+value[2]; ++end;

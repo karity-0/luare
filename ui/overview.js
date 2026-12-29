@@ -96,6 +96,177 @@ const Overview=(()=>{
       show(0);
     };
   }
+  function recoveryView(r){
+    const rows=r.render?.blocks||[],graph=r.definitions;
+    const countLabel=(n,label)=>n+' '+label+(n===1?'':'s');
+    if(r.observedResult){
+      const {lines,result,other}=r.observedResult;
+      const box=make('section','');box.className='recovery';
+      make('strong','Observed result · this run only',box).className='recovery-title';
+      make('div',countLabel(lines.length,'output')+' · '+
+        (result===null?'return unknown':countLabel(result.length,'return value'))+
+        (other?' · '+other+' other events excluded':'')+' · input logic not recovered',box).className='recovery-caption';
+      make('pre',lines.map(x=>x.text).concat(result===null?[]:['return'+(result.length?' '+result.join(', '):'')]).join('\n'),box);
+    }
+    const vm=r.vmSummary;
+    if(vm){
+      const projection=vm.projection;
+      make('h3','VM recovery · '+vm.steps+' steps · '+vm.fragments+' fragments');
+      make('div',!projection?'Partial · check VM flow and observed events':
+        (projection.partial?'Partial':'Candidate')+' · '+projection.outputs+' outputs · '+
+        (projection.returned?'return recovered':'no recovered return'));
+      if(projection)make('pre',projection.blocks.map(x=>x.text).join('\n'));
+      if(!projection||projection.partial){
+        const events=reports[0].filter(e=>['call','write','output','return','error'].includes(e.event));
+        make('pre',events.slice(0,80).map(e=>'#'+e.seq+'  '+e.code).join('\n'));
+      }
+    }
+    function fragments(pieces,prior){
+      const box=make('section','');box.className='recovery';
+      const heading=make('div','',box);heading.className='recovery-title';
+      make('strong',prior?'Separate worker · fragments only':'Partial recovery · '+r.status,heading);
+      const search=make('input','',heading);search.type='search';
+      search.placeholder='Filter by function or text';
+      search.setAttribute('aria-label',search.placeholder);
+      const summary=make('div','',box);summary.className='recovery-caption';
+      const items=pieces.map(f=>{
+        const row=make('details','',box);
+        const name='ƒ'+f.proto+(f.params?' ('+f.params.join(', ')+')':'');
+        make('summary',name+' · '+(f.complete?'full instruction range':'fragment')+
+          (f.nestedSource?' · nested source':'')+(f.captures?.length?' · captures '+f.captures.join(', '):'')+
+          ' · '+countLabel(f.text.split('\n').length,'line'),row);
+        row.ontoggle=()=>{if(row.open&&!row.querySelector('pre'))make('pre',f.text,row);};
+        return {row,text:(row.textContent+' '+f.text).toLowerCase()};
+      });
+      search.oninput=()=>{
+        const q=search.value.trim().toLowerCase();
+        let n=0;
+        for(const {row,text} of items){row.hidden=!text.includes(q);if(!row.hidden)n++;}
+        summary.textContent=n+' / '+pieces.length+' fragments · behavior unverified';
+      };
+      search.oninput();
+      if(items.length&&!prior)items[0].row.open=true;
+    }
+    if(r.parts?.pieces.length)fragments(r.parts.pieces,false);
+    if(r.parts?.failures.length){
+      const issues=make('details','');
+      make('summary',countLabel(r.parts.failures.length,'recovery gap'),issues);
+      for(const f of r.parts.failures)make('div','ƒ'+f.proto+' · PC '+(f.pc??'?')+' · '+f.reason,issues);
+    }
+    if(r.priorParts?.length)fragments(r.priorParts,true);
+    const conflicts=r.diagnostics.filter(d=>d.type==='CONFLICTING');
+    for(const d of conflicts.slice(0,8))make('div','Conflict · '+d.kind+' · '+d.detail).className='recovery-warning';
+    const anchored=r.sites.filter(s=>s.method&&s.sid);
+    if(anchored.length&&source){
+      const items=new Map(source.statements.map(s=>[s.id,s.text]));
+      const group=make('details','');
+      make('summary',countLabel(anchored.length,'inferred branch link')+' · '+
+        countLabel(new Set(anchored.map(s=>s.sid)).size,'source statement'),group);
+      const filter=make('input','',group);filter.type='search';filter.placeholder='Find PC or condition';
+      filter.setAttribute('aria-label',filter.placeholder);
+      const list=make('div','',group),more=make('button','Show more',group);
+      list.className='recovery-list';
+      let pos=0;
+      const append=()=>{
+        const q=filter.value.toLowerCase().trim();
+        let shown=0;
+        while(pos<anchored.length&&shown<100){
+          const s=anchored[pos++],text='PC '+s.key+' · '+items.get(s.sid).slice(0,180);
+          if(q&&!text.toLowerCase().includes(q))continue;
+          const button=make('button',text,list);
+          button.className='branch-source';
+          button.title='L'+s.line+' · '+s.method+' · bytes '+s.bytes.join('–');
+          button.onclick=()=>{modal.close();jumpToSource(s.sid);};
+          shown++;
+        }
+        more.hidden=pos>=anchored.length;
+      };
+      more.onclick=append;
+      filter.oninput=()=>{pos=0;list.replaceChildren();append();};
+      append();
+    }
+    if(!rows.length){
+      if(graph?.nodes.length)drawFlow(panel);
+      return;
+    }
+    const box=make('section','');
+    box.className='recovery';
+    const header=make('div','',box);
+    header.className='recovery-title';
+    make('strong',conflicts.length?'Review conflicts':r.render.holes?'Partial candidate':'Reconstructed candidate',header);
+    const filter=make('select','',header);
+    filter.setAttribute('aria-label','Filter recovery evidence');
+    const labels={INFERRED:'Inferred',STATIC:'Static',MIXED:'Mixed',UNRESOLVED:'Missing',CONFLICTING:'Conflict'};
+    make('option','All lines · '+rows.length,filter).value='';
+    for(const [kind,label] of Object.entries(labels)){
+      const n=r.mapped.filter(m=>m.type===kind).length;
+      if(n)make('option',label+' · '+n,filter).value=kind;
+    }
+    const caption=make('div',r.mapped.filter(m=>m.sid).length+' / '+rows.length+' source links · '+
+      countLabel(r.checks?.checked||0,'return sample')+' checked · behavior unverified',box);
+    caption.title='Checks fixed return counts and comparable literals against recorded samples. No code is executed.';
+    caption.className='recovery-caption';
+    const list=make('div','',box),more=make('button','Show more',box);
+    list.className='recovery-list';
+    let at=0;
+    const append=()=>{
+      let count=0;
+      while(at<rows.length&&count<200){
+        const b=rows[at],m=r.mapped[at++];
+        if(filter.value&&m.type!==filter.value)continue;
+        count++;
+        const row=make('div','',list);row.className='recovery-line';
+        row.dataset.kind=m.type;
+        make('span',labels[m.type],row);
+        const body=make('div','',row);
+        const code=make(m.sid?'button':'code',b.text,body);
+        if(m.sid){
+          code.title='Open source · L'+m.line+(m.bytes?' · bytes '+m.bytes.join('–'):'');
+          code.onclick=()=>{modal.close();jumpToSource(m.sid);};
+        }else if(m.candidates.length){
+          const pick=make('select','',body);
+          pick.setAttribute('aria-label','Possible source statements for line '+m.output);
+          make('option','Possible sources',pick).value='';
+          for(const sid of m.candidates){
+            const s=source.statements.find(x=>x.id===sid);
+            make('option','L'+m.line+'  '+s.text.slice(0,72),pick).value=sid;
+          }
+          pick.onchange=()=>{if(pick.value){modal.close();jumpToSource(pick.value);}};
+        }
+        if(m.issue)make('div',m.issue,body).className='recovery-warning';
+        const action=make(m.tick?'button':'span',m.tick?'Step '+m.tick:m.hits?countLabel(m.hits,'hit'):'—',row);
+        action.title='ƒ'+m.proto+' · PC '+m.pc+(m.tick?' · Open Trace':'');
+        if(m.tick)action.onclick=()=>{modal.close();Overview.onStep(m.tick);};
+      }
+      more.hidden=at>=rows.length;
+    };
+    more.onclick=append;
+    filter.onchange=()=>{at=0;list.replaceChildren();list.scrollTop=0;append();};
+    append();
+    if(graph)drawFlow(box);
+    function drawFlow(box){
+      const details=make('details','',box);
+      make('summary','Data flow · '+countLabel(graph.merges?.length||0,'merge')+' · '+
+        countLabel(graph.unresolved.length,'unresolved site'),details);
+      const def=id=>'PC '+graph.nodes[id].pc+' '+graph.nodes[id].op;
+      const paths=graph.slices||[],isReturn=x=>graph.nodes[x.sink].op==='RETURN';
+      for(const path of [...paths.filter(isReturn).slice(0,32),...paths.filter(x=>!isReturn(x)).slice(0,32)]){
+        const trace=make('details','',details);
+        make('summary','ƒ'+graph.nodes[path.sink].proto+' '+def(path.sink)+' · '+path.dependencies.length+
+          ' sites'+(path.roots.length?' · '+path.roots.slice(0,12).join(', '):'')+
+          (path.gaps.length||path.truncated?' · partial':''),trace);
+        make('pre',path.dependencies.slice(0,128).map(def).join('\n')+(path.dependencies.length>128?'\n…':''),trace);
+      }
+      for(const m of (graph.merges||[]).slice(0,128))
+        make('div','ƒ'+m.proto+' PC '+m.pc+' · '+(m.loop?'loop':'join')+' ← '+
+          (m.parameter?'parameter, ':'')+m.sources.map(def).join(', '),details);
+      for(const id of graph.unresolved.slice(0,64)){
+        const n=graph.nodes[id];
+        make('div','ƒ'+n.proto+' '+def(id)+' · '+(n.inputs.filter(x=>x.from===null)
+          .map(x=>x.origin).join(', ')||'missing operand'),details);
+      }
+    }
+  }
   function draw(){
     panel.replaceChildren();panel.scrollTop=0;
     actions.forEach((b,i)=>b.setAttribute('aria-pressed',String(tabs[i]===selected)));
@@ -151,6 +322,7 @@ const Overview=(()=>{
         if(saved)make('pre','Saved metadata\n'+JSON.stringify(saved,null,2).slice(0,64000));
       }
     }else{
+      if(v)recoveryView(v);
       if(job?.status==='complete'){
         make('div','Static candidate · '+(job.details?.kind||'unspecified')+' · '+(job.result_sha256||'unknown revision').slice(0,12));
         if(v?.linked&&job.source_sha256===source.source.hash){
@@ -221,8 +393,9 @@ const Overview=(()=>{
         make('pre',r.order.slice(0,500).map(x=>x.label).join(' ')+(r.order.length>500?' …':''));
         for(const s of r.sites.slice(0,500)){
           const observed=s.total==null?'counts unknown':s.jumps+' jump / '+s.passes+' pass / '+s.unknown+' unknown';
-          sourceJump(s.sid,'L'+s.line+'   PC '+s.key+'   '+observed+'   '+s.samples+' samples   '+
+          sourceJump(s.sid,'L'+s.line+'   PC '+s.key+'   '+observed+'   '+s.samples+(s.samples===1?' sample   ':' samples   ')+
             (s.omitted??'?')+' omitted   '+(s.sid?'candidate @'+s.sid:'unmapped')+
+            (s.method?' · '+s.method+(s.bytes?' · bytes '+s.bytes.join('–'):''):'')+
             (next.has(s.sid)?'   static '+next.get(s.sid).join(' · '):''));
         }
         if(r.sites.length>500)make('div','First 500 sites · see Branches for all');

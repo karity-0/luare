@@ -30,6 +30,7 @@ class Statement:
     kind: str = "stmt"
     annotations: list[str] = field(default_factory=list)
     calls: list[tuple[str, str]] = field(default_factory=list)  # (symbol, id)
+    choice: str = ""
 
 
 def stable_hex(text: str, prefix: str = "", n: int = 6) -> str:
@@ -404,6 +405,11 @@ def source_lines(src: str, *, with_balance=False):
 
 
 def normalize_source(src: str) -> list[Statement]:
+    if len(src) >= 4096:
+        from luau_syntax import compact_source
+        compact = compact_source(src)
+        if compact:
+            return [Statement(part, line) for part, line in compact]
     out: list[Statement] = []
     pending = []
     pending_line = 1
@@ -431,6 +437,14 @@ def normalize_source(src: str) -> list[Statement]:
         if balance>0 or in_long or re.search(r"(?:[,+\-*/%^]|\band\b|\bor\b|=|(?<!\.)\.{1,2})$", stripped):
             continue
         for semi in split_semicolons("".join(pending)):
+            if re.search(r"(?:=|\breturn)\s*if\b", semi):
+                from luau_syntax import choice_parts
+                parts = choice_parts(semi)
+                if parts:
+                    returns = semi.lstrip().startswith("return")
+                    for part, role in zip(parts, ("test", "yes", "no")):
+                        out.append(Statement(part, pending_line, choice=("return-" if returns else "") + role))
+                    continue
             for part in split_inline_controls(semi):
                 out.append(Statement(part,pending_line))
         pending.clear()
@@ -743,7 +757,8 @@ def assign_runtime_statement_ids(stmts: list[Statement], block_meta: dict[int, d
 
 def annotate(stmts: list[Statement]) -> dict:
     for st in stmts:
-        st.kind = classify(st.text)
+        st.kind = ("terminal" if st.choice.startswith("return-") and not st.choice.endswith("test")
+                   else "stmt" if st.choice else classify(st.text))
 
     block_meta, end_to_start = match_blocks(stmts)
     call_sites_by_stmt = {i: extract_call_sites(st.text) for i, st in enumerate(stmts)}
@@ -783,13 +798,18 @@ def annotate(stmts: list[Statement]) -> dict:
 
     # Find the innermost matched block that contains an index. Used for
     # break/return semantics and function-local flow annotations.
-    def enclosing_blocks(idx: int) -> list[tuple[int, dict]]:
-        found = []
-        for start, fr in block_meta.items():
-            if start < idx <= fr["end"]:
-                found.append((start, fr))
-        found.sort(key=lambda item: item[0], reverse=True)
-        return found
+    parents = []
+    active = []
+    for index in range(len(stmts)):
+        while active and block_meta[active[-1]]["end"] < index:
+            active.pop()
+        parents.append(active[-1] if active else None)
+        if index in block_meta:
+            active.append(index)
+
+    def enclosing_blocks(idx: int):
+        while (idx := parents[idx]) is not None:
+            yield idx, block_meta[idx]
 
     def function_scope(idx: int) -> int | None:
         fr = next(((start, meta) for start, meta in enclosing_blocks(idx) if meta["kind"] == "function"), None)
@@ -953,6 +973,16 @@ def annotate(stmts: list[Statement]) -> dict:
     for end, start in end_to_start.items():
         if block_meta[start]["kind"] == "function":
             stmts[end].annotations.append("-- return -> <caller>")
+
+    # Both expression arms flow to the same continuation (or return).
+    # The final arm may already carry the enclosing block's exit edge.
+    for i, st in enumerate(stmts):
+        if not st.choice.endswith("test"):
+            continue
+        st.annotations.append(f"-- branch true -> {target(i+1)} | false -> {target(i+2)}")
+        if st.choice == "test":
+            exits = [a for a in stmts[i+2].annotations if a.startswith(("-- branch", "-- next", "-- loop"))]
+            stmts[i+1].annotations.extend(exits or [f"-- next -> {target(next_exec(i+2))}"])
 
     # Sequential path for ordinary statements. This makes the text itself a walkable CFG.
     for i, st in enumerate(stmts):

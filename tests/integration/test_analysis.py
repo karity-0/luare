@@ -9,6 +9,42 @@ import analysis_context as ac
 
 
 class ContextTests(unittest.TestCase):
+    def test_dense_source_and_bounded_parser(self):
+        from luau_syntax import parse_luau
+        source = ('\ufeff-- 주석\r\nreturn(function(x) local s=[=[if x then end]=] '
+                  + ' '.join(f'if x<{i} then x+=1 end' for i in range(250))
+                  + ' return x end)(4)').encode()
+        ctx = ac.snapshot(source)
+        tests = [s for s in ctx['statements'] if s['kind']=='if']
+        self.assertEqual(len(tests), 250)
+        self.assertEqual(len(ctx['functions']), 1)
+        for i, s in enumerate(tests):
+            self.assertEqual(s['line'], 2)
+            self.assertEqual(s['function'], ctx['functions'][0]['id'])
+            self.assertEqual(source[slice(*s['conditions'][0]['bytes'])], f'x<{i}'.encode())
+        self.assertIsNone(parse_luau(source, timeout=0))
+
+    def test_luau_expression_edges(self):
+        data = 'local tag="한"; local y=if x>0 then x*3 else nil\r\nreturn y'.encode()
+        context = ac.snapshot(data)
+        _, test, yes, no, ret = context['statements']
+        edges = {(e['from'], e['to'], e['label']) for e in context['edges']}
+        self.assertIn((test['id'], yes['id'], 'true'), edges)
+        self.assertIn((test['id'], no['id'], 'false'), edges)
+        for arm in (yes, no):
+            self.assertIn((arm['id'], ret['id'], 'next'), edges)
+        lo, hi = test['conditions'][0]['bytes']
+        self.assertEqual(data[lo:hi], b'x>0')
+        self.assertEqual(test['column'], len('local tag="한"; '.encode()))
+
+    def test_compact_function_owner(self):
+        data = b'local function f(n) return n+1 end return f(4)'
+        ctx = ac.snapshot(data)
+        returns = [m for s in ctx['statements'] for m in s.get('members', [])
+                   if m['kind']=='return_statement']
+        self.assertEqual([m['owner'] for m in returns], [ctx['statements'][0]['id'], None])
+        self.assertEqual([data[slice(*m['bytes'])] for m in returns], [b'return n+1', b'return f(4)'])
+
     def test_versions_and_byte_ranges(self):
         data = 'local s="한"; print(s); print(s)\r\nlocal function f(a)\r\n if a then\r\n  print(a)\r\n end\r\nend'.encode()
         c = ac.snapshot(data)

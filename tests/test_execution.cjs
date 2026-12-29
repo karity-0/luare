@@ -37,9 +37,26 @@ try{
   assert(nested.includes('print(string.byte(')&&nested.includes('97, 98, 99'));
   const arithmetic=code(capture('local function f(n) local x=math.floor(n*2.5) if x>=5 then return x,nil,x+10 end end local a,b,c=f(3) print(a,b,c)'));
   assert.match(arithmetic,/math\.floor\(v\d+\)/);
-  assert.match(arithmetic,/if 5 <= v\d+ then/);
+  assert.match(arithmetic,/local x = math\.floor\(v\d+\)/);
+  assert.match(arithmetic,/if 5 <= x then/);
   assert.match(arithmetic,/7, nil, 17/);
-  assert(arithmetic.includes('return v'));
+  assert(arithmetic.includes('return x, nil, v'));
+  const tables=code(capture('local a,b={},{} a.n=5 b.n=6 print(a.n+b.n)'));
+  assert(tables.includes('a["n"]')&&tables.includes('b["n"]')&&!tables.includes('unknown_table'));
+  const repeated=capture('local s=0 for i=1,100 do s+=i end print(s)');
+  const compact=code(repeated),expanded=render(repeated,false,true).map(x=>x.text).join('\n');
+  assert(compact.includes('repeated operations')&&compact.includes('print(5050)'));
+  assert(compact.length<expanded.length/3&&!expanded.includes('repeated operations'));
+  const copies=[{event:'start',code:'-- start'},...Array.from({length:12},(_,i)=>({
+    event:'output',code:'print(1)',thread:i<7?1:2,line:1,stack_id:1,seq:i+2
+  })),{event:'return',code:'return'}];
+  const grouped=code(copies);
+  assert(grouped.includes('7 identical outputs')&&grouped.includes('5 identical outputs'));
+  assert.equal(render(copies,false,true).filter(b=>b.row.event==='output').length,12);
+  assert.equal(render(copies,true).filter(b=>b.row.event==='output').length,12);
+  const object=code(capture('local p=Instance.new("Part")\np.Name="Panel"\nprint(p.Name)'));
+  assert(!object.includes('unknown_call')&&object.includes('Instance.new("Part")'));
+  assert.equal((object.match(/"Panel"/g)||[]).length,3);
   const loop=code(capture('local s=0 for i=1,3 do s+=i end print(s)'));
   assert(loop.includes('next index')&&loop.includes('false'));
   const err=code(capture('local function f() return {} end return f()(...)',1));

@@ -6,6 +6,8 @@ from statistics import median
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+from luau_syntax import parse_luau
 sys.path.insert(0,str(ROOT/'plugins/lua-deobfuscator/engine'))
 from ts_utils import parse
 
@@ -17,10 +19,17 @@ def read(file):
 def shape(text):
     if not text:
         return set()
-    parsed=parse(text)
-    if parsed.root.has_error:
+    root=parse_luau(text.encode())
+    if root is None:
+        root=parse(text).root
+    if root.has_error:
         return set()
-    kinds={n.type for n in parsed.walk()}
+    stack=[root]
+    kinds=set()
+    while stack:
+        node=stack.pop()
+        kinds.add(node.type)
+        stack.extend(node.children)
     flags=set()
     if 'vararg_expression' in kinds:
         flags.add('input')
@@ -30,7 +39,7 @@ def shape(text):
         flags.add('function')
     if kinds & {'for_statement','repeat_statement','while_statement'}:
         flags.add('loop')
-    if 'if_statement' in kinds or kinds & {'and','or'}:
+    if kinds & {'if_statement','if_expression','and','or'}:
         flags.add('branch')
     if 'table_constructor' in kinds:
         flags.add('table')
@@ -41,13 +50,16 @@ def evaluate(entry,replay,key='J'):
     src=entry['views'].get(key) or ''
     result=replay['views'].get(key,{})
     valid=bool(result.get('result',{}).get('complete'))
+    tree=parse_luau(src.encode()) if src else None
+    syntax=not tree.has_error if tree is not None else None
     features=set(entry['features'].split())
     if 'vm' in features:
         features.discard('loop')  # guest is straight-line
     observed=shape(src)
-    holes='-- not observed' in src
+    holes=('-- not observed' in src or '-- Partial ·' in src or '-- Return not recovered' in src or
+           (key=='J' and (entry.get('stages') or {}).get('render')=='conflicting'))
     matched=bool(result.get('match')) and valid and len(replay['inputs'])>1
-    qualified=matched and 'input' in observed and not holes
+    qualified=matched and syntax is not False and 'input' in observed and not holes
     if 'vm' in features and 'loop' in observed:
         qualified=False
     checks={}
@@ -59,7 +71,7 @@ def evaluate(entry,replay,key='J'):
     if observed & {'branch','loop','function'}:level=3
     if valid and not holes:level=4
     if qualified:level=5
-    return dict(level=level,checks=checks,produced=bool(src),syntax=valid,holes=holes,matched=matched,
+    return dict(level=level,checks=checks,produced=bool(src),syntax=syntax,completed=valid,holes=holes,matched=matched,
                 incorrect=bool(src) and not matched,verified=qualified)
 
 
@@ -72,7 +84,8 @@ def stats(items):
     r=dict(analysis=rate([i['level']>=2 for i in values]))
     for k in ('expression','dependency','identity','function','branch','loop','table','multiple','effect'):
         r[k]=rate([i['checks'][k] for i in values if k in i['checks']])
-    r['syntax']=rate([i['syntax'] for i in values if i['produced']])
+    r['syntax']=rate([i['syntax'] for i in values if i['syntax'] is not None])
+    r['completed']=rate([i['completed'] for i in values if i['produced']])
     r['executable']=rate([i['level']>=4 for i in values])
     r['verified']=rate([i['verified'] for i in values])
     r['partial']=rate([0<i['level']<4 for i in values])

@@ -7,6 +7,16 @@
   const type=el('event-type'), filter=el('event-query');
   const levels=el('code-levels');
   let executionLevel='';
+  const expandDetail=document.createElement('button');
+  expandDetail.id='expand-detail';
+  expandDetail.hidden=true;
+  levels.after(expandDetail);
+  let expanded=false;
+  expandDetail.onclick=()=>{
+    expanded=!expanded;
+    executionLevel='';
+    render();
+  };
   const reportOnly=document.body.hasAttribute('data-report-only');
   let selectedEvent=null;
   const sourceLines=reportOnly?[]:originalSource.split(/\r?\n/), byLine=new Map();
@@ -847,7 +857,10 @@
     }
     activity=rows.filter(r=>!(clean && r.event==='source_load' && r.compiled===true) && ((path||control) && decisionRow(r) || !detailEvents.has(r.event)) &&
       !(r.event==='read' && (r.cached_value===true || usedReads.has(r.seq)) && r.code.startsWith('do local _ = ')));
-    const blocks=level?executionBlocks(rows,level==="trace"):output&&outputFlow?outputFlow.blocks:parts&&fragments?fragments.blocks:residual&&projection?projection.blocks:preview&&plan?plan.blocks:vm&&vmFlow?vmFlow.blocks:ir&&lifted?lifted.blocks:clean?readableTrace(activity,ranges,rows):control?recoveredFlow(activity,rows.at(-1)?.regions,ranges):outline?structuredRows(activity):null;
+    const blocks=level?executionBlocks(rows,level==="trace",expanded):output&&outputFlow?outputFlow.blocks:parts&&fragments?fragments.blocks:residual&&projection?projection.blocks:preview&&plan?plan.blocks:vm&&vmFlow?vmFlow.blocks:ir&&lifted?lifted.blocks:clean?readableTrace(activity,ranges,rows):control?recoveredFlow(activity,rows.at(-1)?.regions,ranges):outline?structuredRows(activity):null;
+    expandDetail.hidden=level!=='detailed'||!expanded&&!blocks?.some(b=>b.folded||b.text.includes(' repeated operations · steps '));
+    expandDetail.textContent=expanded?'Fold repeats':'Expand repeats';
+    expandDetail.setAttribute('aria-pressed',String(expanded));
     if(blocks) activity=blocks.map(b=>b.row);
     offsets=[];
     let at=0;
@@ -993,6 +1006,15 @@
     code.scrollTop=Math.max(0,(codeText.slice(0,offsets[i]).split('\n').length-4)*parseFloat(getComputedStyle(code).lineHeight));
     syncLine();
   }
+  Overview.onStep=tick=>{
+    type.value='trace';filter.value='';cursor=0;render();
+    const i=activity.findIndex(r=>r.detailStep===tick);
+    if(i<0)return;
+    code.focus();
+    code.setSelectionRange(offsets[i],(offsets[i+1]??codeText.length+1)-1,'backward');
+    code.scrollTop=Math.max(0,(codeText.slice(0,offsets[i]).split('\n').length-4)*parseFloat(getComputedStyle(code).lineHeight));
+    syncLine();
+  };
   // These counts describe adjacent displayed events, never inferred loop trips.
   // Group only whole units on one thread. Keep control and issue rows visible.
   const repetitions=new WeakMap();
@@ -1306,6 +1328,7 @@
     if(!Array.isArray(rows)||!rows.length||rows.length>20000||rows.some(r=>!r||typeof r.event!=='string'||typeof r.code!=='string'||!Number.isInteger(r.line))) throw Error('Expected 1–20,000 karity-logger events.');
     scope.remove();
     imported=external;
+    expanded=false;
     const current=Overview.set(reports);
     linked=!reportOnly && !!current?.linked;
     stacks=indexStacks(rows);
@@ -1342,6 +1365,9 @@
     fragmentOption.disabled=!fragments;
     fragmentOption.textContent='VM fragments'+(fragments?' · '+fragments.items.length:'');
     type.querySelector('[value="projection"]').disabled=!projection;
+    type.querySelector('[value="projection"]').textContent=projection?.partial?'VM code · partial':'VM code · inferred';
+    if(current&&vmFlow)current.vmSummary={projection,steps:vmFlow.graph.steps.length,
+      fragments:fragments?.items?.length||0,partial:!!vmFlow.graph.partial};
     type.querySelector('[value="vm"]').disabled=!vmFlow;
     const exploration=rows.at(-1)?.exploration;
     if(plan)message+=' · Static paths available';
@@ -1351,7 +1377,7 @@
     }
     // Decompiled and merged runs share the same observed-only contract.
     // The Combined view can additionally include marked static paths.
-    const observed=current?.render&&current.stages.coverage?decompileTrace(rows):current?.render;
+    const observed=current?.stages.render==='conflicting'?null:current?.render&&current.stages.coverage?decompileTrace(rows):current?.render;
     lifted=merged||observed||(!current?decompileTrace(rows):null);
     const decompiled=type.querySelector('[value="decompiled"]');
     decompiled.disabled=!lifted;
@@ -1429,7 +1455,7 @@
       !childErrors.length && !waiting && !rows.some(r=>r.event.endsWith('_error')||r.external===true);
     const inputs=rows.find(r=>r.event==='ui_choices' && Array.isArray(r.ui_paths));
     if(inputs)status.textContent+=' · '+inputs.ui_paths.length+' simulated inputs';
-    type.value=inputs?'clean':stopped?'recent':projection?'projection':vmFlow&&!vmFlow.graph.partial&&!merged&&!blocked&&!failed?'vm':merged||preferIR?'decompiled':nativeTrace?'clean':rows[0].event==='start'?'code':failed?'issues':'activity';
+    type.value=inputs?'clean':stopped?'recent':projection&&!projection.partial?'projection':vmFlow&&!vmFlow.graph.partial&&!merged&&!blocked&&!failed?'vm':merged||preferIR?'decompiled':nativeTrace?'clean':rows[0].event==='start'?'code':failed?'issues':'activity';
     filter.value=''; save.disabled=false; render();
     if(loadSite && rows[0].isolation==='linux-seccomp-v1'){
       showRecord(loadSite);

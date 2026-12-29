@@ -22,7 +22,7 @@ def desktop():
     if not python.is_file():
         run(sys.executable, "-m", "venv", env)
     run(python, "-m", "pip", "install", "-r", ROOT / "requirements.txt")
-    run(python, "-c", "import webview, tree_sitter, tree_sitter_lua")
+    run(python, "-c", "import webview, tree_sitter, tree_sitter_lua, tree_sitter_luau")
     run(python, "-B", ROOT / "luare.py", "--version")
 
 

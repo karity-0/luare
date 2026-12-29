@@ -1,3 +1,4 @@
 pywebview>=5.0
-tree-sitter>=0.21
+tree-sitter>=0.25
+tree-sitter-luau==1.2.0
 tree-sitter-lua>=0.2

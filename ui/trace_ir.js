@@ -1,11 +1,15 @@
 // Convert the covered Luau instruction graph to ordered statements and
 // immutable expression nodes. Reject unsupported shapes as a whole: the
 // ordinary event projection is always available, including on old reports.
-function liftTraceIR(data,staticPlan=false) {
-  const requireIR = ok => { if (!ok) throw new Error('Unsupported trace shape'); };
+function liftTraceIR(data,staticPlan=false,recovery=null) {
+  let cursorSite;
+  const requireIR = ok => {
+    if (!ok) throw Object.assign(new Error('Unsupported trace shape'),{site:cursorSite});
+  };
+  const validName=s=>typeof s==='string' && /^[A-Za-z_]\w{0,63}$/.test(s) &&
+    !/^(and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while|continue)$/.test(s);
   const identifier = s => {
-    requireIR(typeof s==='string' && /^[A-Za-z_]\w{0,63}$/.test(s) &&
-      !/^(and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while|continue)$/.test(s));
+    requireIR(validName(s));
     return s;
   };
   const integer=Number.isSafeInteger;
@@ -53,7 +57,7 @@ function liftTraceIR(data,staticPlan=false) {
       locals.get(reg).push({start,end,name});
     }
     const local=(r,pc)=>locals.get(r)?.find(l=>l.start<=pc&&pc<l.end);
-    let cursor=0;
+    let cursor=recovery?.start||0;
     for(const raw of f.ops){
       const [pc,next,hits,before,op,a,b,c,d,aux,k]=raw;
       requireIR(pc===cursor&&[next,hits,before].every(integer)&&next>pc&&next<=pc+2&&hits>=0&&before>=-1);
@@ -91,6 +95,7 @@ function liftTraceIR(data,staticPlan=false) {
         return hole(ops[start]);
       }
       const body=[], regs=new Map();
+      if(recovery&&level===0&&depth===0)recovery.prefix=body;
       let open=null, site, consumed=0;
       const stmt=(kind,fields={})=>body.push({kind,site,...fields});
       const val=(kind,fields={})=>{
@@ -107,9 +112,9 @@ function liftTraceIR(data,staticPlan=false) {
       const key=k=>{constant(k);return identifier(k.slice(1,-1));};
       const read=r=>{
         const l=local(r,site.pc);
-        if(l)return ref(l.name);
+        if(l)return val('ref',{name:identifier(l.name),local:true});
         const v=regs.get(r);
-        if(!v)throw Error('Undefined register');
+        if(!v)throw Object.assign(Error('Undefined register'),{site});
         return v;
       };
       const list=(r,n)=>{
@@ -153,6 +158,18 @@ function liftTraceIR(data,staticPlan=false) {
         }else regs.set(r,v);
       }
       const bin=(op,left,right)=>val('binary',{op,left,right});
+      // A join may introduce a local, or leave a value in a scratch
+      // register consumed by a surrounding expression. Never emit a local
+      // scoped to one arm if the binding starts at the join.
+      const writesValue=x=>x?.available&&
+        /^(LOAD(K|N|NIL|B)|GET(GLOBAL|UPVAL|TABLE(KS|N)?)|MOVE|NOT|MINUS|LENGTH|CONCAT|ADDK?|SUBK?|MULK?|I?DIVK?|MODK?|POWK?|AND|OR)$/.test(x.op) ||
+        x?.available&&/^CALL(FB)?$/.test(x.op)&&x.c===2;
+      const joinValue=(r,join,v)=>{
+        const at=ops[join].pc;
+        if(r===result&&join===end)regs.set(r,v);
+        else put(r,v,at);
+        structures++;
+      };
       function negate(test){
         if(test.kind==='unary'&&test.op==='not ')return test.arg;
         if(test.kind==='binary'&&['==','~='].includes(test.op))return bin(test.op==='=='?'~=':'==',test.left,test.right);
@@ -171,7 +188,7 @@ function liftTraceIR(data,staticPlan=false) {
       for(let i=start;i<end;i++){
         if(consumed){consumed--;continue;}
         requireIR(--work>0);
-        const x=site=ops[i], {op,a,b,c,d,aux,k,pc,next}=x;
+        const x=cursorSite=site=ops[i], {op,a,b,c,d,aux,k,pc,next}=x;
         if(!x.available){
           if(i===0&&f.vararg)continue;
           requireIR(!ops.slice(i,end).some(y=>y.available));
@@ -191,6 +208,35 @@ function liftTraceIR(data,staticPlan=false) {
           // Conditional value diamonds. Lift each arm without executing it.
           // Both arms must define the same temporary without extra statements.
           const edge=ops[target-1];
+          // Luau "if cond then A else B" can select false or nil. A
+          // boolean and/or rewrite would evaluate B incorrectly.
+          if(target>i+2&&edge.op==='JUMP'&&edge.dest>x.dest&&index(edge.dest)<=end){
+            const join=index(edge.dest),left=ops[target-2],right=ops[join-1],r=left.a;
+            if(join<ops.length&&writesValue(left)&&writesValue(right)&&right.a===r&&
+               !local(r,pc)&&!local(r,left.pc)&&!local(r,right.pc)){
+              const yes=block(i+1,target-1,depth+1,false,-1,r);
+              const no=block(target,join,depth+1,false,-1,r);
+              joinValue(r,join,val('select',{test,yes,no,staticArm:yes.site.planned||no.site.planned}));
+              i=join-1;continue;
+            }
+          }
+          // The jump bypasses a replacement for a live temporary. Keep
+          // the original value and the lazy RHS, including chained tests.
+          if(target>i+1&&target<=end&&target<ops.length&&writesValue(edge)&&
+             !local(edge.a,pc)&&!local(edge.a,edge.pc)&&regs.has(edge.a)){
+            const r=edge.a,prior=regs.get(r);
+            const lazy=r===a&&['JUMPIF','JUMPIFNOT'].includes(op);
+            const boolean=prior.kind==='literal'&&['true','false'].includes(prior.value)&&
+              !['JUMPIF','JUMPIFNOT'].includes(op);
+            if(lazy||boolean){
+              const rhs=block(i+1,target,depth+1,false,-1,r);
+              const or=lazy?op==='JUMPIF':prior.value==='true';
+              const choice=bin(or?'or':'and',lazy?prior:or?negate(test):test,rhs);
+              choice.staticArm=!!rhs.site.planned;
+              joinValue(r,target,choice);
+              i=target-1;continue;
+            }
+          }
           if(target>i+2&&target<end&&edge.op==='JUMPIF'&&edge.dest>x.dest&&
               !local(edge.a,pc)&&index(edge.dest)<=end&&ops[target-2].a===edge.a&&
               ops[index(edge.dest)-1].a===edge.a){
@@ -238,6 +284,12 @@ function liftTraceIR(data,staticPlan=false) {
             test=bin('or',bin('and',test,read(sibling.a)),bin('==',read(last.a),constant(load.k)));
             target=index(last.dest);
             i+=3;
+          }else if(i+2<end&&sibling?.op==='LOADK'&&guard(load)&&x.dest===load.next&&
+             load.dest>load.next&&!local(sibling.a,sibling.next)&&
+             [load.a,load.aux].includes(sibling.a)){
+            regs.set(sibling.a,constant(sibling.k));
+            test=bin('or',negate(test),condition(load));
+            target=index(load.dest);i+=2;
           }else if(guard(sibling)&&i+1<end&&
             (sibling.dest===x.dest||x.dest===sibling.next)){
             const both=sibling.dest===x.dest;
@@ -306,17 +358,35 @@ function liftTraceIR(data,staticPlan=false) {
             else if(target.object.kind==='table'){
               const table=target.object;
               const k=target.key?.value;
-              const name=target.name||(typeof k==='string'&&/^"[A-Za-z_]\w*"$/.test(k)?identifier(k.slice(1,-1)):null);
+              const name=target.name||(typeof k==='string'&&validName(k.slice(1,-1))?k.slice(1,-1):null);
               table.items.push(val('entry',{key:target.key,name,v:read(a)}));
               put(b,table);
-            }else stmt('assign',{targets:[target],v:read(a)});
+            }else{
+              const v=read(a),prev=body.at(-1);
+              // Effectful index expressions are safe to regroup only in
+              // their original order, strictly before the first RHS.
+              const keyPC=target.key&&!['literal','ref'].includes(target.key.kind)?target.key.site.pc:-1;
+              // Only combine consecutive table stores whose RHS values
+              // were evaluated before the first store. Never move a fresh
+              // read past a mutation, even through another table alias.
+              if(prev?.store&&v.site.pc<prev.site.pc&&prev.store.last<v.site.pc&&
+                 prev.store.next===pc&&target.object.kind==='ref'&&
+                 (keyPC<0||keyPC>prev.store.keyPC&&keyPC<prev.store.first)){
+                if(prev.kind==='assign'){prev.kind='parallel';prev.args=[prev.v];delete prev.v;}
+                prev.targets.push(target);prev.args.push(v);
+                prev.store={...prev.store,keyPC:Math.max(keyPC,prev.store.keyPC),last:v.site.pc,next};
+              }else stmt('assign',{targets:[target],v,store:target.object.kind==='ref'&&keyPC<v.site.pc?
+                {keyPC,first:v.site.pc,last:v.site.pc,next}:null});
+            }
             break;
           }
           case 'DUPTABLE':case 'NEWTABLE':put(a,val('table',{items:[]}));break;
           case 'SETLIST':{
             const table=regs.get(a);
-            requireIR(table?.kind==='table'&&aux===table.items.length+1);
-            table.items.push(...list(b,c-1));put(a,table);break;
+            requireIR(table?.kind==='table'&&aux===(table.arraySize||0)+1);
+            const items=list(b,c-1);
+            table.arraySize=(table.arraySize||0)+items.length;
+            table.items.push(...items);put(a,table);break;
           }
           case 'CLOSURE':{
             let at=next;
@@ -324,7 +394,7 @@ function liftTraceIR(data,staticPlan=false) {
             while(i+1<end&&ops[i+1].op==='capture'){
               const desc=ops[++i];descriptors.push(desc.a);at=desc.next;
             }
-            const child=funcs.get(d);
+            const child=funcs.get(d)||recovery?.child?.(d);
             const bindings=(child?.up||[]).map((name,j)=>{
               const descriptor=descriptors[j];
               if(descriptor){
@@ -342,7 +412,16 @@ function liftTraceIR(data,staticPlan=false) {
               requireIR(possible.length===1);
               return possible[0];
             });
-            const fn=child?lift(d,depth+1,bindings):{params:['...'],body:hole(x)};
+            let fn;
+            if(child&&recovery?.child){
+              // Each archived procedure gets a separate register map and
+              // instruction budget. Never inherit the caller's temporaries.
+              const nested=liftTraceIR({version:1,root:d,functions:[child]},staticPlan,
+                {...recovery,level:level+1,up:bindings,start:0});
+              fn=nested.root;
+              for(const v of nested.values)values.push(v);
+              holes+=nested.holes;structures+=nested.structures;
+            }else fn=child?lift(d,depth+1,bindings):{params:['...'],body:hole(x)};
             put(a,val('function',fn),at);structures++;break;
           }
           case 'CLOSEUPVALS':break;
@@ -363,6 +442,12 @@ function liftTraceIR(data,staticPlan=false) {
             else if(count<0)open={r:a,v};
             else if(count===1){v.single=true;put(a,v);}
             else if(ops[i+1]?.op?.startsWith('FORGPREP'))regs.set(a,v);
+            else if(!local(a,next)&&i+count<end&&ops.slice(i+1,i+1+count).every((m,j)=>
+              m.op==='MOVE'&&m.b===a+j&&m.a<a&&local(m.a,m.pc)&&local(m.a,m.pc)===local(m.a,m.next))){
+              const targets=ops.slice(i+1,i+1+count).map(m=>ref(local(m.a,m.pc).name));
+              requireIR(new Set(targets.map(t=>t.name)).size===count);
+              stmt('assign',{targets,v});i+=count;
+            }
             else{
               const targets=Array.from({length:count},(_,j)=>{
                 const l=local(a+j,next);requireIR(l?.start===next);return ref(l.name);
@@ -384,14 +469,14 @@ function liftTraceIR(data,staticPlan=false) {
       }
       requireIR(!open);
       if(result>=0){
-        requireIR(!body.length&&regs.has(result)&&site?.a===result);
+        requireIR(!body.length&&regs.has(result));
         return regs.get(result);
       }
       return body;
     }
     return {params,body:block(0,ops.length,level)};
   }
-  const root=lift(data.root,0);
+  const root=lift(data.root,recovery?.level||0,recovery?.up);
   requireIR(used.size===funcs.size);
   return {root,values,structures,holes};
 }
@@ -402,13 +487,21 @@ function renderTraceIR(ir,rows){
   const priority=new Map([['or',1],['and',2],['==',3],['~=',3],['<',3],['<=',3],
     ['..',4],['+',5],['-',5],['*',6],['/',6],['//',6],['%',6],['^',8]]);
   const indent=depth=>'    '.repeat(depth);
-  let staticArm=false;
+  let staticArm=false,locals=new Set(ir.root.params),lastStore=-1,inner=[];
+  const conflict=(site,message)=>{throw Object.assign(new Error(message),{site,conflict:true});};
   function line(site,depth,s){
     if((remaining-=s.length+depth*4+1)<0)throw Error('Trace display budget');
     const event=rows[site.before]||rows[0];
     const row=site.before===-1||site.line>0&&event.line!==site.line?{event:'instruction',line:site.line,code:s}:event;
     const note=site.planned?' -- static, not observed':staticArm?' -- includes an unobserved expression':'';
-    blocks.push({row,text:indent(depth)+s+note,origin:site.planned?'static':staticArm?'mixed':'inferred'});
+    const origin=site.planned?'static':staticArm?'mixed':'inferred';
+    const meta={row,origin,pc:site.pc,proto:site.proto,hits:site.hits,before:site.before};
+    const lines=(indent(depth)+s+note).split('\n');
+    for(const [i,text] of lines.entries()){
+      const b=i>0&&inner[i-1];
+      blocks.push({...b||meta,text});
+    }
+    inner=[];
     staticArm=false;
   }
   function expr(v,depth,min=0){
@@ -416,10 +509,13 @@ function renderTraceIR(ir,rows){
     if(v.staticArm)staticArm=true;
     let text,p=10;
     switch(v.kind){
-      case 'ref':text=v.name;break;
-      case 'varargs':text='...';break;
+      case 'ref':
+        if(v.local&&!locals.has(v.name))conflict(v.site,'Out-of-scope local '+v.name);
+        text=v.name;break;
+      case 'varargs':p=9;text='...';break;
       case 'literal':text=String(v.value);p=text.startsWith('-')?7:9;break;
       case 'unary':p=7;text=v.op+expr(v.arg,depth,p+1);break;
+      case 'select':p=0;text='if '+expr(v.test,depth)+' then '+expr(v.yes,depth)+' else '+expr(v.no,depth);break;
       case 'binary':{
         p=priority.get(v.op);
         const right=v.op==='^'||v.op==='..';
@@ -428,8 +524,10 @@ function renderTraceIR(ir,rows){
       }
       case 'entry':text=(v.name||'['+expr(v.key,depth)+']')+' = '+expr(v.v,depth);break;
       case 'table':p=9;text='{'+args(v.items,depth)+'}';break;
-      case 'field':case 'method':text=expr(v.object,depth,10)+(v.kind==='method'?':':'.')+v.name;break;
-      case 'index':text=expr(v.object,depth,10)+'['+expr(v.key,depth)+']';break;
+      case 'field':case 'method':case 'index':
+        if(v.site.pc<lastStore)conflict(v.site,'Read moved across a table write');
+        text=expr(v.object,depth,10)+(v.kind==='index'?'['+expr(v.key,depth)+']':(v.kind==='method'?':':'.')+v.name);
+        break;
       case 'call':
         if(calls.has(v))throw Error('Repeated call');
         calls.add(v);
@@ -437,8 +535,11 @@ function renderTraceIR(ir,rows){
       case 'function':{
         p=9;
         const pos=blocks.length;
-        body(v.body,depth+1);
-        const lines=blocks.splice(pos).map(x=>x.text);
+        const saved=inner,arm=staticArm;
+        inner=[];staticArm=false;
+        body(v.body,depth+1,v.params,true);
+        const nested=blocks.splice(pos),lines=nested.map(x=>x.text);
+        inner=saved.concat(nested,[null]);staticArm=arm;
         text=['function('+v.params.join(', ')+')',...lines,indent(depth)+'end'].join('\n');
         break;
       }
@@ -453,7 +554,11 @@ function renderTraceIR(ir,rows){
       return x.single&&i===xs.length-1?'('+t+')':t;
     }).join(', ');
   }
-  function body(xs,depth){
+  function body(xs,depth,names=[],functionBody=false,until=null){
+    const outer=locals,store=lastStore;
+    locals=new Set(functionBody?[]:outer);
+    for(const name of names)locals.add(name);
+    if(functionBody)lastStore=-1;
     for(const x of xs){
       const emit=s=>line(x.site,depth,s), show=v=>expr(v,depth);
       switch(x.kind){
@@ -462,7 +567,7 @@ function renderTraceIR(ir,rows){
           const left=args(x.targets,depth);
           if(x.declare&&x.v.kind==='function'){
             emit('local function '+left+'('+x.v.params.join(', ')+')');
-            body(x.v.body,depth+1);
+            body(x.v.body,depth+1,x.v.params,true);
             emit('end');
           }else emit((x.declare?'local ':'')+left+' = '+show(x.v));
           break;
@@ -483,14 +588,18 @@ function renderTraceIR(ir,rows){
           emit('end');break;
         }
         case 'while':emit('while '+show(x.test)+' do');body(x.body,depth+1);emit('end');break;
-        case 'repeat':emit('repeat');body(x.body,depth+1);emit('until '+show(x.test));break;
+        case 'repeat':emit('repeat');body(x.body,depth+1,[],false,()=>emit('until '+show(x.test)));break;
         case 'for':{
           const vs=x.numeric&&x.args[2].value===1?x.args.slice(0,2):x.args;
           emit('for '+x.names.join(', ')+(x.numeric?' = ':' in ')+args(vs,depth)+' do');
-          body(x.body,depth+1);emit('end');break;
+          body(x.body,depth+1,x.names);emit('end');break;
         }
       }
+      if(x.declare||x.kind==='locals')for(const t of x.targets)locals.add(t.name);
+      if(x.targets?.some(t=>t.kind==='field'||t.kind==='index'))lastStore=x.site.pc;
     }
+    if(until)until();
+    locals=outer;lastStore=store;
   }
   body(ir.root.body,0);
   if(ir.values.some(v=>v.kind==='call'&&!calls.has(v)))throw Error('Unplaced call');
@@ -601,11 +710,12 @@ function optimizeTraceIR(ir,options={}){
 
 
 // A definition identifies a program point, not a runtime instance. Frame IDs
-// in dynamic tapes remain separate. Stop propagation at joins and back edges.
+// in dynamic tapes remain separate. Resolve non-local reads on demand.
 function traceDefinitions(data){
-  const nodes=[],unresolved=[];
-  let fuel=65536;
+  const nodes=[],unresolved=[],merges=[],origins={};
+  let fuel=65536,edgesLeft=160000;
   for(const f of data.functions){
+    const first=nodes.length;
     const regs=new Map(),joins=new Set(),slots=new Map(),stores=new Map(),captured=new Set();
     for(const l of f.locals){
       if(!slots.has(l[0]))slots.set(l[0],[]);
@@ -630,7 +740,7 @@ function traceDefinitions(data){
       const read=r=>{
         if(--fuel<0)return;
         const from=regs.get(r);
-        n.inputs.push({slot:key(r),from:from??null});
+        n.inputs.push({slot:key(r),from:from??null,register:r});
         return nodes[from];
       };
       const write=r=>{
@@ -646,7 +756,7 @@ function traceDefinitions(data){
         write(a);
       }else if(op==='GETVARARGS'){
         n.input=true;
-        if(!b)regs.clear();
+        if(!b){n.open=true;write(a);}
         for(let i=0;i<b-1;i++)write(a+i);
       }else if(op==='GETGLOBAL'||op==='GETUPVAL'||op==='CLOSURE'){
         n.binding=op==='GETGLOBAL'?k:op==='GETUPVAL'?f.id+'/up/'+b:d;write(a);
@@ -670,9 +780,17 @@ function traceDefinitions(data){
       }else if(op==='NAMECALL'){read(b);write(a);write(a+1);stores.clear();}
       else if(op==='RETURN'||op==='CALL'||op==='CALLFB'){
         for(let i=0;i<(op==='RETURN'?b-1:Math.max(1,b));i++)read(a+i);
-        if(!b)n.open=true;
+        if(!b){
+          n.open=true;
+          const tail=nodes[n.id-1];
+          if(tail?.proto===f.id&&tail.open&&tail.outputs.length){
+            const last=Number(tail.outputs[0].split('/')[1]);
+            for(let i=a+Number(op!=='RETURN');i<=last;i++)read(i);
+          }
+        }
         if(op!=='RETURN'){
           for(const r of regs.keys())if(r>=a||captured.has(r))regs.delete(r);
+          if(!c){n.open=true;write(a);}
           for(let i=0;i<c-1;i++)write(a+i);
         }else regs.clear();
         stores.clear();
@@ -682,13 +800,105 @@ function traceDefinitions(data){
       else if(op==='CONCAT'){for(let i=b;i<=c;i++)read(i);write(a);}
       else if(/^(ADD|SUB|MUL|DIV|MOD|IDIV|POW|AND|OR)K?$/.test(op)){
         read(b);if(!op.endsWith('K'))read(c);else n.immediate=k;write(a);
+      }else if(op==='FORNPREP'||op==='FORNLOOP'){
+        read(a);read(a+1);read(a+2);write(a+2);stores.clear();
+      }else if(op?.startsWith('FORGPREP')||op==='FORGLOOP'){
+        read(a);read(a+1);read(a+2);
+        if(op==='FORGLOOP')for(let j=0;j<=(aux&255)&&a+2+j<256;j++)write(a+2+j);
+        regs.clear();stores.clear();
       }else if(op!=='CLOSEUPVALS'){
         if(!op||!/^JUMP|^FOR|^(jump|back|loop)$/.test(op))unresolved.push(n.id);
         regs.clear();stores.clear();
       }
     }
+    // Backward SSA construction. Walk each predecessor only as far as
+    // its first defining write. Preserve alternatives, including loop-carried
+    // values. A missing page or a call clobber is never a definition.
+    const byPC=new Map(),incoming=new Map(),defs=new Map();
+    for(let i=first;i<nodes.length;i++)byPC.set(nodes[i].pc,nodes[i]);
+    const edge=(from,to)=>{
+      if(!incoming.has(to))incoming.set(to,[]);
+      incoming.get(to).push(from);
+    };
+    for(const x of f.ops){
+      const [pc,next,,,op,a,,c,d]=x,n=byPC.get(pc);
+      if(n)defs.set(pc,new Set(n.outputs.map(s=>Number(s.split('/')[1]))));
+      if(/^(JUMP|FOR)/.test(op))edge(x,pc+1+d);
+      if(['back','jump','loop'].includes(op))edge(x,a);
+      if(op==='LOADB'&&c)edge(x,next+c);
+      else if(!['RETURN','JUMP','JUMPBACK','jump','back'].includes(op)&&!op?.startsWith('FORGPREP'))edge(x,next);
+    }
+    for(let i=first;i<nodes.length;i++){
+      const n=nodes[i];
+      for(const input of n.inputs){
+        if(input.from!==null)continue;
+        const r=input.register,work=[n.pc],seen=new Set(),sources=new Set();
+        let parameter=false,loop=false,reason='';
+        while(work.length&&!reason){
+          const at=work.pop();
+          if(seen.has(at))continue;
+          seen.add(at);
+          if(at===0&&r<f.params)parameter=true;
+          const prev=incoming.get(at);
+          if(!prev&&!(at===0&&parameter)){reason=at?'gap':'undefined';break;}
+          for(const p of prev||[]){
+            const [pc,,,,op,a]=p;
+            if(--edgesLeft<0||sources.size>32){reason='budget';break;}
+            if(pc>=at)loop=true;
+            if(defs.get(pc)?.has(r)){sources.add(byPC.get(pc).id);continue;}
+            if(!op&&!(pc===0&&f.vararg)||op==='loop'){reason='unobserved';break;}
+            if((op==='CALL'||op==='CALLFB')&&(r>=a||captured.has(r))){reason='call';break;}
+            work.push(pc);
+          }
+        }
+        if(!parameter&&!sources.size&&!reason)reason='undefined';
+        if(reason){
+          input.origin=reason;
+          if(unresolved.at(-1)!==i)unresolved.push(i);
+        }else if(sources.size===1&&!parameter){
+          input.from=sources.values().next().value;
+          input.origin='reaching';
+        }else if(!sources.size){
+          input.origin='parameter';
+        }else{
+          input.origin=loop?'loop':'join';
+          input.merge=merges.length;
+          merges.push({id:input.merge,proto:f.id,pc:n.pc,slot:input.slot,loop,parameter,sources:[...sources]});
+        }
+        origins[input.origin]=(origins[input.origin]||0)+1;
+      }
+    }
   }
-  return {nodes,unresolved,partial:!!unresolved.length||fuel<0};
+  // Back-slice return/effect sites, following versions rather than names.
+  // Only a witnessed storage link may add a table write to the slice.
+  const slices=[];
+  let sliceBudget=32768;
+  for(const sink of nodes){
+    if(!['RETURN','SETGLOBAL','CALL','CALLFB'].includes(sink.op)||!sink.inputs.length)continue;
+    if(sliceBudget<=0||slices.length>=256)break;
+    const todo=[sink.id],seen=new Set(),roots=new Set(),gaps=new Set();
+    while(todo.length&&--sliceBudget>0){
+      const id=todo.pop();
+      if(seen.has(id))continue;
+      seen.add(id);
+      const n=nodes[id];
+      if(n.input)roots.add('... @'+n.pc);
+      if(n.op==='GETUPVAL'||n.op==='GETGLOBAL')roots.add(n.binding);
+      if(n.priorWrite!==undefined)todo.push(n.priorWrite);
+      if(n.missingLiteral)gaps.add(n.id);
+      for(const x of n.inputs){
+        if(x.from!==null)todo.push(x.from);
+        else if(x.merge!==undefined){
+          const m=merges[x.merge];
+          if(m.parameter)roots.add('arg'+(x.register+1));
+          todo.push(...m.sources);
+        }else if(x.origin==='parameter')roots.add('arg'+(x.register+1));
+        else gaps.add(n.id);
+      }
+    }
+    slices.push({sink:sink.id,dependencies:[...seen],roots:[...roots],gaps:[...gaps],truncated:todo.length>0});
+  }
+  return {nodes,unresolved,merges,origins,slices,partial:!!unresolved.length||fuel<0||edgesLeft<0};
 }
 
 
@@ -872,7 +1082,7 @@ function openTraceIndex(data){
       '\\'+String(c).padStart(3,'0');
     return s+'"';
   }
-  function block(id,start=0){
+  function block(id,start=0,withGraph=true){
     const section=page(id,start),ops=[],constants=new Map();
     for(const r of section.rows){
       let {op,pc,next,hits,before,a,b,c,d,k,aux,line}=r,value=null;
@@ -898,12 +1108,174 @@ function openTraceIndex(data){
         ops.push([pc,next,hits,before,op,a,b,c,d,aux??0,value,line]);
       }
     }
+    if(!withGraph)return {...section,ops};
     const graph=traceDefinitions({functions:[{id,ops,locals:[],vararg:funcs.get(id).vararg}]});
     graph.partial ||= section.previous!==undefined||section.next!==undefined;
     return {...section,ops,graph};
   }
   return {root:data.root,functions:funcs.size,sites,words,observed,steps,opaque,info,bindings,constant,page,block,
     ids:()=>funcs.keys()};
+}
+
+// Read an archive incrementally. A cut is legal only at a completed
+// statement, with no control transfer between chunks. Scratch values are
+// discarded at each cut, so unexpected live-ins fail closed.
+function liftArchive(index,rows){
+  const seen=new Set(),blocks=[],procedures=[];
+  let fuel=32768,room=512*1024,structures=0;
+  const check=(condition,reason)=>{if(!condition)throw Error(reason);};
+  function identifier(bytes){
+    check(bytes&&bytes.length<=64&&bytes.every(b=>b<128),'archived binding');
+    return String.fromCharCode(...bytes);
+  }
+  function descriptor(id){
+    const f=index.info(id);
+    check(seen.size<512&&!seen.has(id)&&f.localCount<=512&&f.upCount<=256&&f.childCount<=512,'procedure limit');
+    seen.add(id);
+    const b=index.bindings(id);
+    return {...f,locals:b.locals.map(([r,start,end,s])=>[r,start,end,identifier(s)]),up:b.up.map(identifier)};
+  }
+  function pages(f,emit){
+    let start=0,ops=[];
+    do{
+      const page=index.block(f.id,start,false);
+      check((fuel-=page.ops.length)>=0,'archive preview budget');
+      ops.push(...page.ops);
+      if(f.sites>8192){
+        check(!page.ops.some(x=>/^(JUMP|FOR|CLOSURE)/.test(x[4])||x[4]==='LOADB'&&x[7]),'cross-page control flow');
+        if(ops.length>=2048&&page.next!==undefined){
+          let at=ops.length;
+          while(at>0){
+            const x=ops[at-1];
+            if(/^(ADD|SUB|DIV|MUL|MOD|POW|IDIV|MOVE|LOADN|LOADK)K?$/.test(x[4])&&
+               f.locals.some(l=>l[0]===x[5]&&l[1]<x[0]&&l[2]>x[1]))break;
+            at--;
+          }
+          if(at){emit({...f,ops:ops.splice(0,at)});}
+        }
+      }
+      check(ops.length<=8192,'no safe page boundary');
+      start=page.next;
+    }while(start!==undefined);
+    check(ops.at(-1)?.[4]==='RETURN','incomplete procedure');
+    emit({...f,ops});
+  }
+  const child=id=>{
+    const f=descriptor(id);
+    check(f.sites<=8192,'large child');
+    let result;
+    pages(f,body=>{result=body;});
+    return result;
+  };
+  try{
+    pages(descriptor(index.root),f=>{
+      const start=f.ops[0][0];
+      const ir=liftTraceIR({version:1,root:f.id,functions:[f]},'combined',{child,start});
+      check(!ir.holes,'incomplete closure');
+      if(start)ir.root.params.push(...f.locals.filter(l=>l[1]<=start&&start<l[2]).map(l=>l[3]));
+      const slice=renderTraceIR(ir,rows);
+      for(const b of slice)check((room-=b.text.length+1)>=0,'archive display budget');
+      blocks.push(...slice);structures+=ir.structures;
+    });
+    check(blocks.length,'empty archive');
+    return {blocks,holes:0,structures,functions:seen.size};
+  }catch(e){
+    // Prefer small complete functions over the prefix of a very large one.
+    // Include named captures only as explicit external dependencies.
+    const eligible=[];
+    for(const id of index.ids()){
+      if(eligible.length>=2048)break;
+      const info=index.info(id);
+      if(id===index.root||info.childCount||info.sites>8192)continue;
+      eligible.push(info);
+    }
+    eligible.sort((a,b)=>Number(!!a.upCount)-Number(!!b.upCount)||
+      Number(!a.observed)-Number(!b.observed)||Number(a.sites<5)-Number(b.sites<5)||
+      Number(a.sites>512)-Number(b.sites>512));
+    const prefixes=[];
+    for(const {id,sites} of eligible){
+      if(fuel<=0||room<=0||procedures.length>=128||seen.size>=512)break;
+      if(sites>fuel)continue;
+      try{
+        seen.delete(id);
+        const f=child(id);
+        const piece=procedurePreview(f,rows,true);
+        if(!piece||piece.text.length>room)continue;
+        piece.nestedSource=id>index.root;
+        if(piece.complete){
+          procedures.push(piece);
+          room-=piece.text.length;
+        }else if(prefixes.length<32)prefixes.push(piece);
+      }catch{/* Missing bindings leave the raw instructions available. */}
+    }
+    for(const p of prefixes)if(p.text.length<=room){procedures.push(p);room-=p.text.length;}
+    return {blocks,procedures,reason:e.message,partial:true};
+  }
+}
+
+function procedurePreview(f,rows,planned){
+  if(new Set(f.up).size!==f.up.length||f.up.some(n=>typeof n!=='string'||!/^[A-Za-z_]\w{0,63}$/.test(n)))return null;
+  const state={up:f.up};
+  let ir,complete=false;
+  try{
+    ir=liftTraceIR({version:1,root:f.id,functions:[f]},planned?'combined':false,state);
+    complete=!ir.holes&&f.ops.at(-1)[4]==='RETURN'&&f.ops.every((x,i)=>
+      (planned||x[2]>0)&&x.length===12||x[4]==='capture'||(i===0&&f.vararg));
+  }catch(e){
+    if(!state.prefix?.length)return null;
+    ir={root:{params:f.locals.filter(l=>l[0]<f.params&&l[1]===(f.vararg?1:0)).map(l=>l[3]),body:state.prefix},values:[]};
+    if(f.vararg)ir.root.params.push('...');
+  }
+  const blocks=renderTraceIR(ir,rows);
+  if(!blocks.some(b=>b.text.trim()&&!b.text.trim().startsWith('--'))){
+    if(!complete||f.ops.some(x=>!['RETURN','PREPVARARGS',undefined].includes(x[4])))return null;
+    return {proto:f.id,complete,params:ir.root.params,captures:f.up,text:'return',empty:true};
+  }
+  return {proto:f.id,complete,params:ir.root.params,captures:f.up,
+    text:blocks.map(b=>b.text).join('\n')};
+}
+
+// A bounded preview may include intact procedures and fully lifted
+// statements before the first unsupported site. Never label it runnable.
+function recoverTraceParts(data,rows,planned){
+  const pieces=[],failures=[];
+  let room=96000,fuel=16384;
+  for(const f of data.functions){
+    if(room<=0||fuel<=0)break;
+    if(f.id!==data.root&&f.up.length)continue;
+    const state={};
+    const source=f.id===data.root?data:{version:1,root:f.id,functions:[f]};
+    fuel-=source.functions.reduce((n,g)=>n+g.ops.length,0);
+    let ir,complete=false;
+    try{
+      ir=liftTraceIR(source,planned?'combined':false,state);
+      complete=!ir.holes&&f.ops.at(-1)[4]==='RETURN'&&f.ops.every((x,i)=>
+        (planned||x[2]>0)&&x.length===12||x[4]==='capture'||(i===0&&f.vararg));
+    }
+    catch(e){
+      failures.push({proto:e.site?.proto??f.id,pc:e.site?.pc,reason:e.message});
+      if(!state.prefix?.length)continue;
+      ir={root:{params:f.locals.filter(l=>l[0]<f.params&&l[1]===(f.vararg?1:0)).map(l=>l[3]),body:state.prefix},values:[]};
+    }
+    try{
+      const blocks=renderTraceIR(ir,rows);
+      if(!blocks.length)continue;
+      const text=blocks.map(b=>b.text).join('\n');
+      if((room-=text.length)>=0)pieces.push({proto:f.id,text,params:ir.root.params,complete,nestedSource:f.id>data.root});
+    }catch(e){failures.push({proto:f.id,pc:e.site?.pc,reason:e.message});}
+  }
+  // A failed root must not suppress later closures with named upvalues.
+  const known=new Set(pieces.map(p=>p.proto));
+  let extra=8192;
+  for(const f of data.functions){
+    if(f.id===data.root||!f.up.length||known.has(f.id)||f.ops.length>extra||pieces.length>=128)continue;
+    extra-=f.ops.length;
+    try{
+      const piece=procedurePreview(f,rows,planned);
+      if(piece&&piece.text.length<=room){pieces.push(piece);room-=piece.text.length;}
+    }catch{/* Never invent a missing closure parent. */}
+  }
+  return {pieces,failures};
 }
 
 // Window records are partial evidence, never a standalone candidate. PCs
