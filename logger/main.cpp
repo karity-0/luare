@@ -1,3 +1,4 @@
+#include "offline_http.h"
 #include "environment_profile.h"
 #ifdef LOGGER_ISOLATED
 #include "isolation.h"
@@ -1477,9 +1478,8 @@ struct Session {
     int entryScript=0;
     std::unordered_map<string,string> guestFiles;
     size_t guestFileBytes=0;
-    bool stubInput=false,urlsClipped=false;
-    std::unordered_map<string,string> httpStubs;
-    std::vector<string> requestedUrls;
+    bool stubInput=false;
+    OfflineHttp http;
     string urlReport() const;
     EnvironmentProfile profile;
     string scriptPath="Workspace.Script";
@@ -3727,16 +3727,16 @@ int playerMouse(lua_State* L,int player,const string& call){
 }
 
 string Session::urlReport() const {
-    if(requestedUrls.empty() && !urlsClipped)return {};
+    if(http.urls().empty() && !http.wasClipped())return {};
     string out=R"(,"requested_urls":[)";
     bool first=true;
-    for(auto& url:requestedUrls){
+    for(auto& url:http.urls()){
         if(!first)out+=",";
         first=false;
         appendQuoted(out,url,true);
     }
     out+="]";
-    if(urlsClipped)out+=R"(,"urls_clipped":true)";
+    if(http.wasClipped())out+=R"(,"urls_clipped":true)";
     return out;
 }
 
@@ -3747,19 +3747,15 @@ int httpResponse(lua_State* L,string_view op,int index,const string& call,const 
     if(lua_type(L,index)==LUA_TSTRING){
         auto value=stringData(L,index);
         if(value.size()<=2048)url=string(value);
-        else s.urlsClipped=true;
+        else s.http.markClipped();
     }
-    if(!url.empty() && std::find(s.requestedUrls.begin(),s.requestedUrls.end(),url)==s.requestedUrls.end()){
-        if(s.requestedUrls.size()<64)s.requestedUrls.push_back(url);
-        else s.urlsClipped=true;
-    }
-    auto found=s.httpStubs.find(url);
+    const auto* response=s.http.lookup(op,url);
     string info=R"(,"operation":)"+quote(op,true)+R"(,"http_url":)"+quote(url,true)+meta;
-    if(found==s.httpStubs.end() || op=="HttpPost" || op=="HttpPostAsync"){
+    if(!response){
         emit(L,"blocked","-- blocked: "+call,-1,info);
         engineError(L,"Network access is disabled");
     }
-    auto& body=found->second;
+    const auto& body=*response;
     emit(L,"call",call+" -- local HTTP stub",-1,info+R"(,"stubbed":true,"response_bytes":)"+std::to_string(body.size()));
     if(op=="request"){
         lua_createtable(L,0,4);
@@ -5203,25 +5199,7 @@ int mainImpl(int argc, char** argv) {
     if (!in) { std::cerr << "Cannot open input\n"; return 2; }
 #endif
 #ifdef LOGGER_ISOLATED
-    if(s.stubInput){
-        // Little-endian lengths, followed by the ordinary source stream.
-        auto size=[&](){
-            unsigned char b[4];
-            if(!in.read(reinterpret_cast<char*>(b),4))return UINT32_MAX;
-            return uint32_t(b[0]) | uint32_t(b[1])<<8 | uint32_t(b[2])<<16 | uint32_t(b[3])<<24;
-        };
-        auto count=size();
-        if(count>32)return 2;
-        size_t remaining=4*MiB;
-        for(unsigned i=0;i<count;i++){
-            auto n=size(),m=size();
-            if(!n || n>2048 || m>MiB || m>remaining)return 2;
-            remaining-=m;
-            string key(n,'\0'),body(m,'\0');
-            if(!in.read(key.data(),n) || !in.read(body.data(),m) ||
-               !s.httpStubs.emplace(std::move(key),std::move(body)).second)return 2;
-        }
-    }
+    if(s.stubInput && !s.http.readFrame(in))return 2;
 #endif
     constexpr size_t maxSource = 10 * MiB;
     string source(maxSource+1, '\0');
