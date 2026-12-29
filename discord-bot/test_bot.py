@@ -37,6 +37,20 @@ class WorkerTests(unittest.TestCase):
             self.assertIn(status,result.summary)
             self.assertNotIn("candidate.lua",result.files)
 
+    def test_bad_handshake_receives_no_input(self):
+        with patch("worker.subprocess.Popen") as launch:
+            child = launch.return_value.__enter__.return_value
+            child.stdout.readline.return_value = b"invalid"
+            with self.assertRaises(worker.AnalysisError):
+                worker.deobfuscate("return 1", ".lua", {}, False)
+            child.communicate.assert_not_called()
+            child.stdin.write.assert_not_called()
+
+    def test_deobfuscate_requires_isolation(self):
+        with patch("worker.subprocess.Popen", side_effect=OSError("missing sandbox")):
+            with self.assertRaises(worker.AnalysisError):
+                worker.deobfuscate("return 2 + 4", ".lua", {}, False)
+
     def test_deobfuscate(self):
         result = run_job("deobfuscate", "s.lua", b"return 2 + 4", MIB)
         self.assertIn(b"return 6", result.files["candidate.lua"])
@@ -44,6 +58,7 @@ class WorkerTests(unittest.TestCase):
         full = run_job("deobfuscate", "s.lua", b"return 2 + 4", MIB, full=True)
         with zipfile.ZipFile(BytesIO(full.files["deobfuscate.zip"])) as archive:
             self.assertTrue(json.loads(archive.read("analysis.json"))["passes"])
+            self.assertEqual(json.loads(archive.read("analysis.json"))["isolation"], "linux-seccomp-v1")
             self.assertEqual(archive.read("candidate.lua"), result.files["candidate.lua"])
         unchanged = run_job("deobfuscate", "s.lua", b"return 6", MIB)
         self.assertFalse(unchanged.files)

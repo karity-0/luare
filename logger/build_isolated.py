@@ -87,3 +87,8 @@ with tempfile.TemporaryDirectory(prefix='logger-build-') as td:
     shutil.copyfile(work/'isolated',out/'logger-linux.new')
     os.chmod(out/'logger-linux.new',0o755)
     os.replace(out/'logger-linux.new',out/'logger-linux')
+
+    subprocess.run(['g++', '-std=c++17', '-O2', '-fPIC', '-shared', '-Wl,-z,relro,-z,now',
+                    root/'deob_isolation.cpp', '-o', work/'guard.so'], check=True)
+    shutil.copyfile(work/'guard.so', out/'deob-isolation.so.new')
+    os.replace(out/'deob-isolation.so.new', out/'deob-isolation.so')

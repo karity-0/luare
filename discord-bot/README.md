@@ -87,7 +87,11 @@ Short results appear in a channel code block. Long results and code containing M
 
 ## Runtime and updates
 
-Keep `discord-bot/` inside luaRE. Install the [native inspector](../README.md#installation) for syntax checks and the isolated workers for traces. Node.js 18+ enables the desktop formatters. Without Node, the bot returns recorded statements and events.
+Keep `discord-bot/` inside luaRE. Install the [native inspector](../README.md#installation) for syntax checks and the isolated workers for traces and deobfuscation. For Windows hosts, also create the Linux environment inside WSL2 in the same discord-bot directory with `python3 -m venv .venv-wsl` and `.venv-wsl/bin/python -m pip install -r requirements.txt`.
+
+Deobfuscation is static. A Linux subprocess loads the bundled parser, then uses the logger's Landlock, seccomp and resource limits before receiving source over a pipe. No host retry is allowed. The external native structure inspector is unavailable in this mode. Flow, check and report still run in ordinary resource-limited processes.
+
+Node.js 18+ enables the desktop formatters. Without Node, the bot returns recorded statements and events.
 
 Each request starts a fresh worker. Local analyzer and report changes apply to the next request. Rebuild changed workers with `python install.py --isolated` from the repository root. Add `--native` for inspector changes.
 

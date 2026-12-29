@@ -75,10 +75,34 @@ def flow(source, suffix, full):
 
 
 def deobfuscate(source, suffix, options, full):
-    sys.path.insert(0, str(ROOT / "plugins" / "lua-deobfuscator"))
-    import plugin
-
-    result, details = plugin.transform(source, options)
+    worker = Path(__file__).with_name("isolated_deob.py")
+    if sys.platform == "linux":
+        command = [sys.executable, "-I", "-B", str(worker)]
+    elif os.name == "nt":
+        command = [str(Path(os.environ["SystemRoot"]) / "System32/wsl.exe"),
+                   "--cd", str(worker.parent), "--exec", "./.venv-wsl/bin/python",
+                   "-I", "-B", worker.name, "--relay"]
+    else:
+        raise AnalysisError("Linux 또는 WSL2 격리가 필요합니다.")
+    try:
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, bufsize=0) as child:
+            try:
+                # The outer job has a 30 second wall limit, including the handshake.
+                if child.stdout.readline(32) != b"luaRE-isolated-v2\n":
+                    raise ValueError("missing handshake")
+                payload = json.dumps(options).encode() + b"\n" + source.encode("utf8")
+                data, _ = child.communicate(payload, timeout=22)
+                if child.returncode or len(data) > 32 * MIB:
+                    raise ValueError("worker failed")
+                result, details = json.loads(data)
+                if details.get("isolation") != "linux-seccomp-v1":
+                    raise ValueError("isolation")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise AnalysisError("격리된 정적 분석에 실패했습니다. Linux/WSL2 설치와 입력 크기를 확인하세요.")
     # A native inspector failure can contain a local executable or temp path.
     if details["kind"] == "unparsed" and not details.get("views"):
         raise AnalysisError("Luau 구조를 읽지 못했습니다. 서버의 네이티브 검사기 설치를 확인하세요.")
