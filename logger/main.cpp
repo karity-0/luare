@@ -3037,8 +3037,22 @@ int readField(lua_State* L) {
     lua_getref(L, object(L, 1)->fields);
     lua_pushvalue(L, 2);
     lua_rawget(L, -2);
-    if(lua_isnil(L,-1) && lua_type(L,2)==LUA_TSTRING && session(L).tree.count(id))
-        observedDefaults::fill(L,session(L).classes.at(id),bytes(L,2));
+    bool modeled=false;
+    if(lua_isnil(L,-1) && lua_type(L,2)==LUA_TSTRING && session(L).tree.count(id)){
+        const auto& cls=session(L).classes.at(id);
+        auto field=bytes(L,2);
+        modeled=observedDefaults::fill(L,cls,field);
+        if(!modeled && cls.size()+1+field.size()<=longestProperty && field.find('.')==string_view::npos){
+            auto prop=catalog(propertyTypes,cls+"."+string(field));
+            if(prop && !nonScriptable(cls,field)){
+                auto type=prop->type;
+                if(type=="bool")lua_pushboolean(L,false);
+                else if(type=="string")lua_pushliteral(L,"");
+                else if(type=="float" || type=="double" || type=="int" || type=="int64")lua_pushnumber(L,0);
+                modeled=!lua_isnil(L,-1);
+            }
+        }
+    }
     if (!lua_isnil(L, -1)) {
         if (lua_tolightuserdata(L, -1) == &nilMarker) lua_pushnil(L);
         auto& s=session(L);
@@ -3105,7 +3119,9 @@ int readField(lua_State* L) {
             numeric=(cls=="Humanoid" && (field=="Health" || field=="MaxHealth")) ||
                 (isClass(cls,"ValueBase") && (field=="Value" || field=="MinValue" || field=="MaxValue"));
         }
-        emit(L,"read","do local _ = "+path+" end",-1,known?",\"cached_value\":true":numeric?scalarMeta(L):"");
+        string meta=known?",\"cached_value\":true":numeric?scalarMeta(L):"";
+        if(modeled)meta+=R"(,"modeled":true)";
+        emit(L,"read","do local _ = "+path+" end",-1,meta);
         rememberResult(L,path);
         return 1;
     }

@@ -24,6 +24,65 @@ local ok,err=pcall(Instance.new,"Player")
 assert(not ok and err:find("WritePlayer",1,true))
 """)
 
+    def test_primitive_defaults(self):
+        self.trace("""
+assert(type(workspace.DistributedGameTime)=="number" and workspace.DistributedGameTime==0)
+assert(type(game.CreatorId)=="number" and game.CreatorId==0)
+workspace.Gravity=77
+assert(workspace.Gravity==77)
+""")
+        modeled=[r["code"] for r in self.rows if r.get("modeled") is True]
+        for field in ("DistributedGameTime","CreatorId"):
+            self.assertEqual(sum(field in code for code in modeled),2)
+        self.assertFalse(any("Gravity" in code for code in modeled))
+
+    def test_primitive_catalog(self):
+        import re
+        data=(ROOT/"api_data.inc").read_text(encoding="utf8")
+        def table(name):
+            return data.split(name+"[]={",1)[1].split("};",1)[0]
+        kinds={"double":"number","int":"number","int64":"number","float":"number",
+               "bool":"boolean","string":"string"}
+        rules=re.findall(r'\{"([^"]+)","(\w+)",',table("propertyRules"))
+        props=dict(re.findall(r'\{"([^"]+)","([^"]+)"\}',table("propertyTypes")))
+        declared={key:t for key,t in rules if t in kinds}
+        self.assertEqual(set(declared.values()),set(kinds))
+        missing=[key for key,t in declared.items() if props.get(key)!=t]
+        self.assertEqual(len(missing),0,missing[:10])
+
+        # Check every accessible class in batches below the worker event limits.
+        classes=re.findall(r'\{"(\w+)","\w*",(true|false),(true|false)\}',table("classesDB"))
+        groups={}
+        for key,t in props.items():
+            if t in kinds:
+                cls,field=key.split(".",1)
+                groups.setdefault(cls,[]).append((field,kinds[t]))
+        cases=[]
+        for cls,service,blocked in classes:
+            if cls not in groups:
+                continue
+            if cls=="DataModel":expr="game"
+            elif cls=="Player":expr="game.Players.LocalPlayer"
+            elif service=="true":expr=f'game:GetService("{cls}")'
+            elif blocked=="false":expr=f'Instance.new("{cls}")'
+            else:continue
+            fields=",".join('{"'+f+'","'+t+'"}' for f,t in groups[cls])
+            cases.append(f'check(function() return {expr} end,{{{fields}}})')
+        self.assertGreater(len(cases),100)
+        for i in range(0,len(cases),12):
+            self.trace("""
+local function check(create,fields)
+    local ok,obj=pcall(create)
+    if not ok then return end
+    for _,pair in ipairs(fields) do
+        local readable,v=pcall(function() return obj[pair[1]] end)
+        if readable then
+            assert(type(v)==pair[2],obj.ClassName.."."..pair[1].." got "..type(v))
+        end
+    end
+end
+"""+"\n".join(cases[i:i+12]))
+
     def test_client_registry(self):
         rows=self.trace((ROOT / "test_registry_test.luau").read_text(encoding="utf8"),"--client-startup")
         self.assertIn('print("registry ok")',rows)

@@ -160,7 +160,7 @@ def generate(source):
                     if declared not in enum_names:
                         raise ValueError(declared)
                     declared="Enum."+declared
-                elif declared not in values and declared!="float":
+                elif declared not in values and kind["Category"]!="Primitive":
                     continue
                 field=member["Name"]
                 if not field or not field.isascii() or not field.isprintable() or "." in field:
