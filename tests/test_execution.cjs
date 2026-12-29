@@ -77,5 +77,7 @@ try{
   const hidden=[writes[0],{event:'source_load',compiled:true,code:'-- loaded'},...writes.slice(1,3)];
   assert.equal(readableTrace(writes.slice(0,3),new WeakMap(),hidden).length,3);
   assert(!cleanRows(waits.slice(0,-1)).includes('for i'));
+  const report=cleanRows([{event:'error',code:'-- failed',requested_urls:['https://example.invalid/a']}]);
+  assert(report.includes('-- Requested URLs') && report.includes('https://example.invalid/a'));
   console.log('Execution views passed');
 }finally{fs.rmSync(dir,{recursive:true,force:true});}

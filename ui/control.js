@@ -172,6 +172,13 @@ function readableTrace(rows, ranges, source=rows, nested=false){
     blocks.push({row,text});
     i=end+1;
   }
+  const terminal=source.at(-1);
+  if(Array.isArray(terminal?.requested_urls)){
+    const urls=terminal.requested_urls.slice(0,64).filter(u=>typeof u==='string' && u.length<=2048);
+    const lines=urls.map(u=>'-- '+JSON.stringify(u).replace(/[\u2028\u2029]/g,' '));
+    if(terminal.urls_clipped)lines.push('-- More URLs omitted');
+    if(lines.length)blocks.push({row:terminal,text:'-- Requested URLs\n'+lines.join('\n')});
+  }
   if(offer){
     // Replay effects have their own thread and stack identifiers. Link the
     // display to the observation point, not a made-up primary row number.

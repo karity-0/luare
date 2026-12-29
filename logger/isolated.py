@@ -14,6 +14,55 @@ READY=b'luaRE-isolated-v2\n'
 _script_path=None
 _profile=None
 
+_stubs=None
+
+def stub_frame(stubs):
+    import struct
+    if type(stubs) is not dict or len(stubs)>32:
+        raise ValueError("Expected at most 32 HTTP stubs")
+    parts=[struct.pack("<I",len(stubs))]
+    remaining=4*MIB
+    for url,body in stubs.items():
+        if (not isinstance(url,str) or not url.startswith(("https://","http://")) or
+                any(ord(c)<=32 or ord(c)==127 for c in url) or len(url.encode())>2048):
+            raise ValueError("Invalid stub URL")
+        if type(body) is not bytes or len(body)>min(MIB,remaining):
+            raise ValueError("HTTP stub byte limit")
+        remaining-=len(body)
+        key=url.encode()
+        parts.extend((struct.pack("<II",len(key),len(body)),key,body))
+    return b"".join(parts)
+
+
+def read_stubs(manifest):
+    # Local CLI only. Guest-supplied URLs are never used as paths.
+    def read(path,limit):
+        fd=os.open(path,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+        with os.fdopen(fd,"rb") as stream:
+            info=os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size>limit:
+                raise ValueError("Invalid or oversized HTTP stub file")
+            data=stream.read(limit+1)
+            if len(data)>limit:raise ValueError("HTTP stub byte limit")
+            return data
+    def unique(pairs):
+        result=dict(pairs)
+        if len(result)!=len(pairs):raise ValueError("Duplicate stub URL")
+        return result
+    path=Path(manifest)
+    paths=json.loads(read(path,128*1024).decode("utf8"),object_pairs_hook=unique)
+    if type(paths) is not dict:raise ValueError("Expected URL to file mapping")
+    stub_frame(dict.fromkeys(paths,b""))
+    stubs={}
+    remaining=4*MIB
+    for url,name in paths.items():
+        if not isinstance(name,str) or not name or name.startswith("//"):
+            raise ValueError("Expected local stub filename")
+        stubs[url]=read(path.parent/name,min(remaining,MIB))
+        remaining-=len(stubs[url])
+    return stubs
+
+
 def profile_args(profile):
     """Validate before spawn. Only bounded scalar arguments cross into Luau."""
     import re
@@ -66,12 +115,17 @@ def await_isolation(selector, child, deadline):
     return True
 
 
-def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None, script_path=None, profile=None):
+def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None, script_path=None, profile=None, stubs=None):
     if binary not in ('logger-linux','logger53-linux'):
         raise ValueError('Unknown isolated worker')
     if len(data)>MAX:
         raise ValueError('input limit')
     args=[ROOT/'.build'/binary,'trace','-','--json','--summary','--limit',str(limit)]
+    if stubs is None:stubs=_stubs
+    if stubs is not None:
+        if binary!='logger-linux':raise ValueError("Stubs require Luau")
+        data=stub_frame(stubs)+data
+        args.append("--stub-input")
     if profile is None:profile=_profile
     if profile is not None:
         if binary!='logger-linux':raise ValueError('Profiles require Luau')
@@ -1009,6 +1063,12 @@ if __name__=='__main__':
             sys.exit('Invalid Luau replay seed')
         seed=int(value[0])
     verify(binary)
+    if '--http-stubs' in sys.argv[2:]:
+        values=sys.argv[sys.argv.index('--http-stubs',2)+1:][:1]
+        if binary!='logger-linux' or len(values)!=1 or sys.argv.count('--http-stubs')!=1:
+            sys.exit('Invalid HTTP stub manifest')
+        try:_stubs=read_stubs(values[0])
+        except (OSError,ValueError,RecursionError) as exc:sys.exit(f'Invalid HTTP stubs. {exc}')
     if '--profile' in sys.argv[2:] or '--profile-json' in sys.argv[2:]:
         flag='--profile' if '--profile' in sys.argv[2:] else '--profile-json'
         values=sys.argv[sys.argv.index(flag,2)+1:][:1]

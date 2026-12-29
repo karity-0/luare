@@ -1501,6 +1501,10 @@ struct Session {
     int entryScript=0;
     std::unordered_map<string,string> guestFiles;
     size_t guestFileBytes=0;
+    bool stubInput=false,urlsClipped=false;
+    std::unordered_map<string,string> httpStubs;
+    std::vector<string> requestedUrls;
+    string urlReport() const;
     EnvironmentProfile profile;
     string scriptPath="Workspace.Script";
     size_t initialHeap=0;
@@ -1751,6 +1755,7 @@ string observedStack(lua_State* L,string_view kind,int* eventLine=nullptr);
                ",\"clock_reads\":"+to_string(s.clockReads)+",\"last_clock_step\":"+to_string(s.lastClockRead)+
                ",\"frame_reads\":"+to_string(s.frameReads)+",\"last_frame_step\":"+to_string(s.lastFrameRead);
 #endif
+        extra+=s.urlReport();
         string trail="[";
         size_t first=s.steps>Session::trailSize?s.steps-Session::trailSize:0;
 #ifdef LOGGER_ISOLATED
@@ -1945,7 +1950,7 @@ void emit(lua_State* L, const char* kind, const string& code, int line = -1, con
         if(s.usedApproximation && !strcmp(kind,"error"))row+=",\"used_approximation\":true";
         row+=extra;
         if(!strcmp(kind,"return") || !strcmp(kind,"error") || !strcmp(kind,"suspended"))
-            row+=s.summaryLoss()+s.comparisonTail()+s.details.report(s.steps);
+            row+=s.urlReport()+s.summaryLoss()+s.comparisonTail()+s.details.report(s.steps);
         if(s.skippedWaits && (!strcmp(kind,"return") || !strcmp(kind,"suspended") || !strcmp(kind,"error")))
             row+=R"(,"omitted_waits":)"+std::to_string(s.skippedWaits);
         row+=stack;
@@ -3734,6 +3739,51 @@ int playerMouse(lua_State* L,int player,const string& call){
     return 1;
 }
 
+string Session::urlReport() const {
+    if(requestedUrls.empty() && !urlsClipped)return {};
+    string out=R"(,"requested_urls":[)";
+    bool first=true;
+    for(auto& url:requestedUrls){
+        if(!first)out+=",";
+        first=false;
+        appendQuoted(out,url,true);
+    }
+    out+="]";
+    if(urlsClipped)out+=R"(,"urls_clipped":true)";
+    return out;
+}
+
+// Responses are exact local snapshots. No URL is ever resolved by the worker.
+int httpResponse(lua_State* L,string_view op,int index,const string& call,const string& meta){
+    auto& s=session(L);
+    string url;
+    if(lua_type(L,index)==LUA_TSTRING){
+        auto value=stringData(L,index);
+        if(value.size()<=2048)url=string(value);
+        else s.urlsClipped=true;
+    }
+    if(!url.empty() && std::find(s.requestedUrls.begin(),s.requestedUrls.end(),url)==s.requestedUrls.end()){
+        if(s.requestedUrls.size()<64)s.requestedUrls.push_back(url);
+        else s.urlsClipped=true;
+    }
+    auto found=s.httpStubs.find(url);
+    string info=R"(,"operation":)"+quote(op,true)+R"(,"http_url":)"+quote(url,true)+meta;
+    if(found==s.httpStubs.end() || op=="HttpPost" || op=="HttpPostAsync"){
+        emit(L,"blocked","-- blocked: "+call,-1,info);
+        engineError(L,"Network access is disabled");
+    }
+    auto& body=found->second;
+    emit(L,"call",call+" -- local HTTP stub",-1,info+R"(,"stubbed":true,"response_bytes":)"+std::to_string(body.size()));
+    if(op=="request"){
+        lua_createtable(L,0,4);
+        lua_pushboolean(L,true);lua_setfield(L,-2,"Success");
+        lua_pushinteger(L,200);lua_setfield(L,-2,"StatusCode");
+        lua_newtable(L);lua_setfield(L,-2,"Headers");
+        lua_pushlstring(L,body.data(),body.size());lua_setfield(L,-2,"Body");
+    }else lua_pushlstring(L,body.data(),body.size());
+    return 1;
+}
+
 int invokeObject(lua_State* L, const char* method) {
     if(!object(L,1))luaL_typeerror(L,1,"Instance");
     auto& s = session(L);
@@ -3757,14 +3807,13 @@ int invokeObject(lua_State* L, const char* method) {
         if(s.tree.count(id)){
             const string& cls=s.classes.at(id);
             string_view op(method);
-            if(auto capability=serviceValues::requiredCapability(cls,op))
-                engineError(L,"The current thread cannot call '%s' (lacking capability %s)",method,capability);
 #ifdef LOGGER_ISOLATED
             if(cls=="DataModel" && (op=="HttpGet" || op=="HttpGetAsync" || op=="HttpPost" || op=="HttpPostAsync")){
-                emit(L,"blocked","-- blocked: "+call,-1,R"(,"operation":)"+quote(method,true)+originMeta(inputs,partial));
-                engineError(L,"Network access is disabled");
+                return httpResponse(L,op,2,call,originMeta(inputs,partial));
             }
 #endif
+            if(auto capability=serviceValues::requiredCapability(cls,op))
+                engineError(L,"The current thread cannot call '%s' (lacking capability %s)",method,capability);
             if(!isClass(cls,"Instance") && !declaresMember(cls,op))
                 engineError(L,"%s is not a valid member of %s",method,cls.c_str());
             if(propertyValues::method(op) && isClass(cls,"Instance")){
@@ -4662,8 +4711,7 @@ int guestRequest(lua_State* L){
     luaL_checktype(L,1,LUA_TTABLE);
     lua_rawgetfield(L,1,"Url");
     luaL_checktype(L,-1,LUA_TSTRING);
-    emit(L,"blocked","-- blocked: request("+displayString(L,-1,512)+")",-1,R"(,"operation":"request")");
-    engineError(L,"Network access is disabled");
+    return httpResponse(L,"request",-1,"request("+displayString(L,-1,512)+")",{});
 }
 #ifdef LOGGER_ISOLATED
 int virtualElapsed(lua_State* L){
@@ -5076,6 +5124,7 @@ int mainImpl(int argc, char** argv) {
         }
         if(arg=="--static-plan"){plan=true;continue;}
 #ifdef LOGGER_ISOLATED
+        if(arg=="--stub-input"){s.stubInput=true;continue;}
         if(arg=="--ui-choice" && i+1<argc){
             string_view value=argv[++i];
             auto n=std::from_chars(value.data(),value.data()+value.size(),s.uiChoice);
@@ -5165,6 +5214,27 @@ int mainImpl(int argc, char** argv) {
 #ifndef LOGGER_ISOLATED
     std::ifstream in(argv[2], std::ios::binary);
     if (!in) { std::cerr << "Cannot open input\n"; return 2; }
+#endif
+#ifdef LOGGER_ISOLATED
+    if(s.stubInput){
+        // Little-endian lengths, followed by the ordinary source stream.
+        auto size=[&](){
+            unsigned char b[4];
+            if(!in.read(reinterpret_cast<char*>(b),4))return UINT32_MAX;
+            return uint32_t(b[0]) | uint32_t(b[1])<<8 | uint32_t(b[2])<<16 | uint32_t(b[3])<<24;
+        };
+        auto count=size();
+        if(count>32)return 2;
+        size_t remaining=4*MiB;
+        for(unsigned i=0;i<count;i++){
+            auto n=size(),m=size();
+            if(!n || n>2048 || m>MiB || m>remaining)return 2;
+            remaining-=m;
+            string key(n,'\0'),body(m,'\0');
+            if(!in.read(key.data(),n) || !in.read(body.data(),m) ||
+               !s.httpStubs.emplace(std::move(key),std::move(body)).second)return 2;
+        }
+    }
 #endif
     constexpr size_t maxSource = 10 * MiB;
     string source(maxSource+1, '\0');

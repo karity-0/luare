@@ -20,6 +20,20 @@ The path is a dotted Instance name with up to 16 components and 128 UTF-8 bytes.
 
 The default `plain` profile has no executor globals. Set `executor` to `"executor"` for `getgenv`, `writefile`, `readfile` and `request`. Files are per-run memory entries (128 names, 1 MiB per file, 4 MiB total). Requests never contact a network.
 
+## Local HTTP responses
+
+Use a UTF-8 JSON object mapping exact HTTP or HTTPS URLs to local files. Relative filenames resolve from the manifest directory. For example, put the following in `responses.json`.
+
+```json
+{"https://example.invalid/one":"one.luau","https://example.invalid/two":"two.luau"}
+```
+
+```sh
+python3 -I isolated.py --stdin --http-stubs responses.json < loader.luau
+```
+
+Only the local Luau supervisor reads files. It accepts up to 32 entries in a 128 KiB manifest, 1 MiB per response and 4 MiB combined. After isolation succeeds it sends the bytes over stdin. The worker uses exact matches for HttpGet, HttpGetAsync and the executor request API. Unmapped URLs and HttpPost calls stay blocked. No network requests are sent. The terminal event lists up to 64 unique requested URLs of up to 2048 bytes each. The `urls_clipped` flag marks omissions. Clean displays the list as comments. URLs may contain private query parameters, so review reports before sharing. Discord jobs have no stub option.
+
 ## Isolated workers
 
 The desktop defaults to **Isolated · Luau**. Lua 5.3 uses a separate worker. Discord traces always use isolation. All three execute the input.
