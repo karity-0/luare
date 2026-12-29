@@ -835,6 +835,31 @@ struct Grid {
     int count=0;
 };
 }
+struct EnvironmentProfile {
+    uint64_t placeId=0,gameId=0,userId=0;
+    string playerName="Player",jobId;
+    bool executor=false;
+
+    bool set(string_view key,string_view value){
+        if(key=="--executor"){
+            executor=value=="executor";
+            return executor || value=="plain";
+        }
+        if(key=="--player-name" || key=="--job-id"){
+            const bool player=key=="--player-name";
+            if(value.size()>(player?32:128) || (player && value.empty()))return false;
+            for(char c:value)
+                if(!(c>='a' && c<='z') && !(c>='A' && c<='Z') && !(c>='0' && c<='9') &&
+                   c!='_' && (player || c!='-'))return false;
+            (player?playerName:jobId)=value;
+            return true;
+        }
+        auto& id=key=="--place-id"?placeId:key=="--game-id"?gameId:userId;
+        auto result=std::from_chars(value.data(),value.data()+value.size(),id);
+        return result.ec==std::errc() && result.ptr==value.data()+value.size() && id<(1ULL<<53);
+    }
+};
+
 struct Session {
     struct Track {
         struct Point {float time;bool marker;string name,value;};
@@ -1474,6 +1499,14 @@ struct Session {
     int callbackDepth=0, fires=0;
     int localPlayerId=0, mouseRef=0;
     int entryScript=0;
+    std::unordered_map<string,string> guestFiles;
+    size_t guestFileBytes=0;
+    bool stubInput=false,urlsClipped=false;
+    std::unordered_map<string,string> httpStubs;
+    std::vector<string> requestedUrls;
+    string urlReport() const;
+    EnvironmentProfile profile;
+    string scriptPath="Workspace.Script";
     size_t initialHeap=0;
     std::unordered_set<int> cageInputs;
     double nextAvatarValidation=0;
@@ -1722,6 +1755,7 @@ string observedStack(lua_State* L,string_view kind,int* eventLine=nullptr);
                ",\"clock_reads\":"+to_string(s.clockReads)+",\"last_clock_step\":"+to_string(s.lastClockRead)+
                ",\"frame_reads\":"+to_string(s.frameReads)+",\"last_frame_step\":"+to_string(s.lastFrameRead);
 #endif
+        extra+=s.urlReport();
         string trail="[";
         size_t first=s.steps>Session::trailSize?s.steps-Session::trailSize:0;
 #ifdef LOGGER_ISOLATED
@@ -1916,7 +1950,7 @@ void emit(lua_State* L, const char* kind, const string& code, int line = -1, con
         if(s.usedApproximation && !strcmp(kind,"error"))row+=",\"used_approximation\":true";
         row+=extra;
         if(!strcmp(kind,"return") || !strcmp(kind,"error") || !strcmp(kind,"suspended"))
-            row+=s.summaryLoss()+s.comparisonTail()+s.details.report(s.steps);
+            row+=s.urlReport()+s.summaryLoss()+s.comparisonTail()+s.details.report(s.steps);
         if(s.skippedWaits && (!strcmp(kind,"return") || !strcmp(kind,"suspended") || !strcmp(kind,"error")))
             row+=R"(,"omitted_waits":)"+std::to_string(s.skippedWaits);
         row+=stack;
@@ -3037,8 +3071,22 @@ int readField(lua_State* L) {
     lua_getref(L, object(L, 1)->fields);
     lua_pushvalue(L, 2);
     lua_rawget(L, -2);
-    if(lua_isnil(L,-1) && lua_type(L,2)==LUA_TSTRING && session(L).tree.count(id))
-        observedDefaults::fill(L,session(L).classes.at(id),bytes(L,2));
+    bool modeled=false;
+    if(lua_isnil(L,-1) && lua_type(L,2)==LUA_TSTRING && session(L).tree.count(id)){
+        const auto& cls=session(L).classes.at(id);
+        auto field=bytes(L,2);
+        modeled=observedDefaults::fill(L,cls,field);
+        if(!modeled && cls.size()+1+field.size()<=longestProperty && field.find('.')==string_view::npos){
+            auto prop=catalog(propertyTypes,cls+"."+string(field));
+            if(prop && !nonScriptable(cls,field)){
+                auto type=prop->type;
+                if(type=="bool")lua_pushboolean(L,false);
+                else if(type=="string")lua_pushliteral(L,"");
+                else if(type=="float" || type=="double" || type=="int" || type=="int64")lua_pushnumber(L,0);
+                modeled=!lua_isnil(L,-1);
+            }
+        }
+    }
     if (!lua_isnil(L, -1)) {
         if (lua_tolightuserdata(L, -1) == &nilMarker) lua_pushnil(L);
         auto& s=session(L);
@@ -3105,7 +3153,20 @@ int readField(lua_State* L) {
             numeric=(cls=="Humanoid" && (field=="Health" || field=="MaxHealth")) ||
                 (isClass(cls,"ValueBase") && (field=="Value" || field=="MinValue" || field=="MaxValue"));
         }
-        emit(L,"read","do local _ = "+path+" end",-1,known?",\"cached_value\":true":numeric?scalarMeta(L):"");
+        string meta=known?",\"cached_value\":true":numeric?scalarMeta(L):"";
+        // Tag actual receivers, not identifiers that happen to look like
+        // profile fields. The supervisor follows the condition's read IDs.
+        if(lua_type(L,2)==LUA_TSTRING && s.tree.count(id)){
+            auto field=bytes(L,2);
+            if(s.classes.at(id)=="DataModel" && (field=="PlaceId" || field=="GameId" || field=="JobId"))
+                meta+=R"(,"profile_field":)"+quote(field,true);
+            if(id==s.localPlayerId){
+                if(field=="Name" || field=="DisplayName")meta+=R"(,"profile_field":"PlayerName")";
+                if(field=="UserId" || field=="userId")meta+=R"(,"profile_field":"UserId")";
+            }
+        }
+        if(modeled)meta+=R"(,"modeled":true)";
+        emit(L,"read","do local _ = "+path+" end",-1,meta);
         rememberResult(L,path);
         return 1;
     }
@@ -3646,7 +3707,9 @@ int newInstance(lua_State* L) {
     const string klass(bytes(L,1).substr(0,bytes(L,1).find(char(0))));
     if(klass.empty())luaL_error(L,"expected a class name");
     if(klass=="Player")engineError(L,"The current thread cannot create 'Player' (lacking capability WritePlayer)");
-    if(offlineSettings::restricted(klass) || localEndpoints::unavailable(klass) || klass=="VirtualInput" || klass=="StandardPages" || klass=="Pages" || klass=="ChatWindowConfiguration" || klass=="InputObject" || klass=="AnimationTrack" || klass=="EditableMesh" || klass=="EditableImage" || klass=="Terrain" || klass=="PlayerGui" || klass=="PlayerScripts" || klass=="ConfigSnapshot")engineError(L,"Unable to create an Instance of type \"%s\"",klass.c_str());
+    const auto* type=catalog(classesDB,klass);
+    if(!type || type->notCreatable)
+        engineError(L,"Unable to create an Instance of type \"%s\"",klass.c_str());
     string args=quote(klass);
     if(parent) args+=", "+show(L,parent);
     const string name=makeObject(L,{},klass);
@@ -3687,6 +3750,51 @@ int playerMouse(lua_State* L,int player,const string& call){
     return 1;
 }
 
+string Session::urlReport() const {
+    if(requestedUrls.empty() && !urlsClipped)return {};
+    string out=R"(,"requested_urls":[)";
+    bool first=true;
+    for(auto& url:requestedUrls){
+        if(!first)out+=",";
+        first=false;
+        appendQuoted(out,url,true);
+    }
+    out+="]";
+    if(urlsClipped)out+=R"(,"urls_clipped":true)";
+    return out;
+}
+
+// Responses are exact local snapshots. No URL is ever resolved by the worker.
+int httpResponse(lua_State* L,string_view op,int index,const string& call,const string& meta){
+    auto& s=session(L);
+    string url;
+    if(lua_type(L,index)==LUA_TSTRING){
+        auto value=stringData(L,index);
+        if(value.size()<=2048)url=string(value);
+        else s.urlsClipped=true;
+    }
+    if(!url.empty() && std::find(s.requestedUrls.begin(),s.requestedUrls.end(),url)==s.requestedUrls.end()){
+        if(s.requestedUrls.size()<64)s.requestedUrls.push_back(url);
+        else s.urlsClipped=true;
+    }
+    auto found=s.httpStubs.find(url);
+    string info=R"(,"operation":)"+quote(op,true)+R"(,"http_url":)"+quote(url,true)+meta;
+    if(found==s.httpStubs.end() || op=="HttpPost" || op=="HttpPostAsync"){
+        emit(L,"blocked","-- blocked: "+call,-1,info);
+        engineError(L,"Network access is disabled");
+    }
+    auto& body=found->second;
+    emit(L,"call",call+" -- local HTTP stub",-1,info+R"(,"stubbed":true,"response_bytes":)"+std::to_string(body.size()));
+    if(op=="request"){
+        lua_createtable(L,0,4);
+        lua_pushboolean(L,true);lua_setfield(L,-2,"Success");
+        lua_pushinteger(L,200);lua_setfield(L,-2,"StatusCode");
+        lua_newtable(L);lua_setfield(L,-2,"Headers");
+        lua_pushlstring(L,body.data(),body.size());lua_setfield(L,-2,"Body");
+    }else lua_pushlstring(L,body.data(),body.size());
+    return 1;
+}
+
 int invokeObject(lua_State* L, const char* method) {
     if(!object(L,1))luaL_typeerror(L,1,"Instance");
     auto& s = session(L);
@@ -3710,14 +3818,13 @@ int invokeObject(lua_State* L, const char* method) {
         if(s.tree.count(id)){
             const string& cls=s.classes.at(id);
             string_view op(method);
-            if(auto capability=serviceValues::requiredCapability(cls,op))
-                engineError(L,"The current thread cannot call '%s' (lacking capability %s)",method,capability);
 #ifdef LOGGER_ISOLATED
             if(cls=="DataModel" && (op=="HttpGet" || op=="HttpGetAsync" || op=="HttpPost" || op=="HttpPostAsync")){
-                emit(L,"blocked","-- blocked: "+call,-1,R"(,"operation":)"+quote(method,true)+originMeta(inputs,partial));
-                engineError(L,"Network access is disabled");
+                return httpResponse(L,op,2,call,originMeta(inputs,partial));
             }
 #endif
+            if(auto capability=serviceValues::requiredCapability(cls,op))
+                engineError(L,"The current thread cannot call '%s' (lacking capability %s)",method,capability);
             if(!isClass(cls,"Instance") && !declaresMember(cls,op))
                 engineError(L,"%s is not a valid member of %s",method,cls.c_str());
             if(propertyValues::method(op) && isClass(cls,"Instance")){
@@ -4578,7 +4685,6 @@ void step(lua_State* L, lua_Debug* ar) {
 #if defined(LOGGER_ISOLATED) || defined(_WIN32)
 #include "unicode.inc"
 #endif
-#ifdef LOGGER_ISOLATED
 // Guest globals only. No controller environment exists in this worker.
 int guestGlobals(lua_State* L){
     lua_pushvalue(L,LUA_GLOBALSINDEX);
@@ -4586,6 +4692,39 @@ int guestGlobals(lua_State* L){
     emit(L,"call","getgenv() -- guest environment");
     return 1;
 }
+int guestFile(lua_State* L){
+    auto& s=session(L);
+    bool write=lua_toboolean(L,lua_upvalueindex(1));
+    luaL_checktype(L,1,LUA_TSTRING);
+    auto key=bytes(L,1);
+    if(key.empty() || key.size()>256 || key.find(char(0))!=string_view::npos)
+        engineError(L,"Invalid virtual filename");
+    auto it=s.guestFiles.find(string(key));
+    if(write){
+        luaL_checktype(L,2,LUA_TSTRING);
+        auto value=stringData(L,2);
+        size_t prior=it==s.guestFiles.end()?0:it->second.size();
+        if(value.size()>MiB || s.guestFileBytes-prior+value.size()>4*MiB ||
+           (it==s.guestFiles.end() && s.guestFiles.size()>=128))
+            engineError(L,"Virtual file budget exceeded");
+        s.guestFiles[string(key)]=string(value);
+        s.guestFileBytes=s.guestFileBytes-prior+value.size();
+        emit(L,"call","writefile("+quote(key)+", ...) -- memory only",-1,
+             R"(,"virtual_file":true,"input_bytes":)"+std::to_string(value.size()));
+        return 0;
+    }
+    if(it==s.guestFiles.end())engineError(L,"Virtual file not found");
+    lua_pushlstring(L,it->second.data(),it->second.size());
+    emit(L,"call","readfile("+quote(key)+") -- memory only",-1,R"(,"virtual_file":true)");
+    return 1;
+}
+int guestRequest(lua_State* L){
+    luaL_checktype(L,1,LUA_TTABLE);
+    lua_rawgetfield(L,1,"Url");
+    luaL_checktype(L,-1,LUA_TSTRING);
+    return httpResponse(L,"request",-1,"request("+displayString(L,-1,512)+")",{});
+}
+#ifdef LOGGER_ISOLATED
 int virtualElapsed(lua_State* L){
     auto& s=session(L);
     ++s.frameReads;s.lastFrameRead=s.steps;
@@ -4628,7 +4767,39 @@ void prepareTime(lua_State* L){
 #endif
 // Stable source label for the in-memory entry chunk. Changing Instance.Name
 // or Parent later must not rewrite the source of existing closures.
-constexpr char entryChunk[] = "=input";
+void placeScript(lua_State* L,Session& s){
+    lua_getglobal(L,"game");
+    auto path=string_view(s.scriptPath);
+    bool first=true;
+    while(path.find('.')!=string_view::npos){
+        auto end=path.find('.');
+        string part(path.substr(0,end));
+        path.remove_prefix(end+1);
+        int parent=lua_gettop(L);
+        if(first && s.services.count(part))lua_getref(L,s.services.at(part));
+        else if(first && (part=="ServerScriptService" || part=="ReplicatedStorage" || part=="StarterGui")){
+            makeObject(L,"game."+part);
+            initializeService(L,part,parent);
+        }else{
+            makeObject(L,"script.Parent");
+            instance(L,object(L,-1),"Folder",parent);
+            auto folder=object(L,-1);
+            s.tree.at(folder->id).name=part;
+            lua_pushstring(L,part.c_str());property(L,folder,"Name",-1);lua_pop(L,1);
+        }
+        lua_remove(L,parent);
+        first=false;
+    }
+    lua_getglobal(L,"script");
+    auto entry=object(L,-1);
+    s.tree.at(entry->id).name=string(path);
+    lua_pushlstring(L,path.data(),path.size());property(L,entry,"Name",-1);lua_pop(L,1);
+    if(!first){
+        attach(L,entry->id,object(L,-2)->id);
+        property(L,entry,"Parent",-2);
+    }
+    lua_pop(L,2);
+}
 void prepare(lua_State* L, Session& s) {
     FFlag::DebugLuauBufferVectorLibrary.value=true;
     FFlag::LuauCoroutineFinally.value=true;
@@ -4719,10 +4890,6 @@ void prepare(lua_State* L, Session& s) {
             instance(L,entry,"Script");
             s.entryScript=entry->id;
             localInstance(L,entry);
-            s.tree.at(entry->id).name=entryChunk+1;
-            lua_pushstring(L,entryChunk+1);
-            property(L,entry,"Name",-1);
-            lua_pop(L,1);
         }
         if (name=="workspace") {
             lua_getglobal(L,"game");
@@ -4780,17 +4947,18 @@ void prepare(lua_State* L, Session& s) {
         lua_pushstring(L,name.c_str());
         property(L,model,"Name",-1);
         lua_pop(L,1);
-        lua_pushinteger(L,0);
-        for(auto key:{"PlaceId","GameId","PlaceVersion"})property(L,model,key,-1);
-        lua_pop(L,1);
-        lua_pushliteral(L,"");
-        for(auto key:{"JobId","PrivateServerId"})property(L,model,key,-1);
-        lua_pop(L,1);
+        auto put=[&](const char* key){property(L,model,key,-1);lua_pop(L,1);};
+        lua_pushnumber(L,double(s.profile.placeId));put("PlaceId");
+        lua_pushnumber(L,double(s.profile.gameId));put("GameId");
+        lua_pushinteger(L,0);put("PlaceVersion");
+        lua_pushstring(L,s.profile.jobId.c_str());put("JobId");
+        lua_pushliteral(L,"");put("PrivateServerId");
         pushDefaultEnum(L,"CreatorType","User");
         property(L,model,"CreatorType",-1);
         lua_pop(L,1);
     }
     lua_pop(L,1);
+    placeScript(L,s);
     prepareQueryValues(L);
     localEndpoints::prepare(L);
     offlineSettings::prepare(L);
@@ -4893,8 +5061,6 @@ void prepare(lua_State* L, Session& s) {
         }
         lua_pop(L,1);
     }
-    lua_pushcfunction(L,guestGlobals,"getgenv");
-    lua_setglobal(L,"getgenv");
     lua_pushcfunction(L,virtualElapsed,"time");
     lua_setglobal(L,"time");
     lua_pushcfunction(L,virtualTimestamp,"tick");
@@ -4913,6 +5079,15 @@ void prepare(lua_State* L, Session& s) {
         lua_setglobal(L,name);
     }
 #endif
+    if(s.profile.executor){
+        lua_pushcfunction(L,guestGlobals,"getgenv");lua_setglobal(L,"getgenv");
+        lua_pushcfunction(L,guestRequest,"request");lua_setglobal(L,"request");
+        for(bool write:{false,true}){
+            auto name=write?"writefile":"readfile";
+            lua_pushboolean(L,write);
+            lua_pushcclosure(L,guestFile,name,1);lua_setglobal(L,name);
+        }
+    }
     if(s.json && (s.summary || s.flow
 #ifdef LOGGER_ISOLATED
         || s.effectsOnly
@@ -4932,7 +5107,7 @@ void prepare(lua_State* L, Session& s) {
 int mainImpl(int argc, char** argv) {
     Session s;
     if (argc < 3 || (string_view(argv[1]) != "inspect" && string_view(argv[1]) != "trace" && string_view(argv[1]) != "check")) {
-        std::cerr << "Usage: karity-logger inspect|check|trace FILE [--json] [--flow|--summary] [--external NAME] [--infer-members] [--deferred-signals] [--client-startup] [--view-at frame,w,h,x,y,top,bottom,nearMM] [--limit N]\n";
+        std::cerr << "Usage: karity-logger inspect|check|trace FILE [--json] [--flow|--summary] [--external NAME] [--infer-members] [--deferred-signals] [--client-startup] [--script-path PATH] [--view-at frame,w,h,x,y,top,bottom,nearMM] [--limit N]\n";
         return 2;
     }
     bool check = string_view(argv[1]) == "check";
@@ -4945,8 +5120,22 @@ int mainImpl(int argc, char** argv) {
         // Explicit capability check for launchers requiring this build.
         if (arg == "--job-limits") continue;
 #endif
+        if((arg=="--place-id" || arg=="--game-id" || arg=="--user-id" ||
+            arg=="--player-name" || arg=="--job-id" || arg=="--executor") && i+1<argc){
+            if(!s.profile.set(arg,argv[++i]))return 2;
+            continue;
+        }
+        if(arg=="--script-path" && i+1<argc){
+            s.scriptPath=argv[++i];
+            const auto& p=s.scriptPath;
+            if(p.empty() || p.size()>128 || p.front()=='.' || p.back()=='.' || p.find("..")!=string::npos ||
+               std::count(p.begin(),p.end(),'.')>15 || p.find_first_of(":/\\")!=string::npos ||
+               std::any_of(p.begin(),p.end(),[](unsigned char c){return c<32 || c==127;}))return 2;
+            continue;
+        }
         if(arg=="--static-plan"){plan=true;continue;}
 #ifdef LOGGER_ISOLATED
+        if(arg=="--stub-input"){s.stubInput=true;continue;}
         if(arg=="--ui-choice" && i+1<argc){
             string_view value=argv[++i];
             auto n=std::from_chars(value.data(),value.data()+value.size(),s.uiChoice);
@@ -5012,6 +5201,9 @@ int mainImpl(int argc, char** argv) {
 #else
     if(s.limit>50000000u)return 2;
 #endif
+#ifdef __linux__
+    contentDigest::prepare();
+#endif
 #ifdef _WIN32
     if (!installJobLimits()) return 3;
     const string hostInfo=R"(,"windows_job":{"processes":1,"commit_mib":256,"user_cpu_seconds":15})";
@@ -5019,7 +5211,6 @@ int mainImpl(int argc, char** argv) {
     // Cache the system time zone while /etc/localtime is still readable.
     // No guest input has been read. seccomp continues to deny file access.
     tzset();
-    contentDigest::prepare();
     if(string_view(argv[2])!="-" || !s.json || !prepareUnicode() || !isolateLogger(s.pooledRetry))return 125;
     const string hostInfo=R"(,"isolation":"linux-seccomp-v1","optimization":)"+std::to_string(optimization)+
         (s.pooledRetry?string(R"(,"pooled_retry":true)"):"")+
@@ -5034,6 +5225,27 @@ int mainImpl(int argc, char** argv) {
 #ifndef LOGGER_ISOLATED
     std::ifstream in(argv[2], std::ios::binary);
     if (!in) { std::cerr << "Cannot open input\n"; return 2; }
+#endif
+#ifdef LOGGER_ISOLATED
+    if(s.stubInput){
+        // Little-endian lengths, followed by the ordinary source stream.
+        auto size=[&](){
+            unsigned char b[4];
+            if(!in.read(reinterpret_cast<char*>(b),4))return UINT32_MAX;
+            return uint32_t(b[0]) | uint32_t(b[1])<<8 | uint32_t(b[2])<<16 | uint32_t(b[3])<<24;
+        };
+        auto count=size();
+        if(count>32)return 2;
+        size_t remaining=4*MiB;
+        for(unsigned i=0;i<count;i++){
+            auto n=size(),m=size();
+            if(!n || n>2048 || m>MiB || m>remaining)return 2;
+            remaining-=m;
+            string key(n,'\0'),body(m,'\0');
+            if(!in.read(key.data(),n) || !in.read(body.data(),m) ||
+               !s.httpStubs.emplace(std::move(key),std::move(body)).second)return 2;
+        }
+    }
 #endif
     constexpr size_t maxSource = 10 * MiB;
     string source(maxSource+1, '\0');
@@ -5094,7 +5306,7 @@ int mainImpl(int argc, char** argv) {
     // Keep the VM owner idle. Script entry points are resumable threads.
     L=lua_newthread(root);
     s.initialHeap=s.heap;
-    int status = luau_load(L, entryChunk, code.data(), code.size(), 0);
+    int status = luau_load(L, ("="+s.scriptPath).c_str(), code.data(), code.size(), 0);
     const bool loadFailed = status != 0;
 #ifdef LOGGER_ISOLATED
     string().swap(code);
@@ -5127,8 +5339,13 @@ int mainImpl(int argc, char** argv) {
         lua_callbacks(L)->debugstep = step;
         lua_callbacks(L)->debugprotectederror = protectedError;
         lua_singlestep(L, 1);
+        const auto& profile=s.profile;
+        string profileMeta=R"(,"profile":{"PlaceId":)"+std::to_string(profile.placeId)+
+            R"(,"GameId":)"+std::to_string(profile.gameId)+R"(,"UserId":)"+std::to_string(profile.userId)+
+            R"(,"PlayerName":)"+quote(profile.playerName,true)+R"(,"JobId":)"+quote(profile.jobId,true)+
+            R"(,"executor":)"+quote(profile.executor?"executor":"plain",true)+"}";
         emit(L, "start", "-- Observed path. External calls are simulated. Opaque handles are placeholders.",-1,
-             hostInfo+(s.clientStartup?",\"client_startup\":true":"")+",\"replay_seed\":"+std::to_string(s.replaySeed));
+             hostInfo+profileMeta+",\"script_path\":"+quote(s.scriptPath,true)+(s.clientStartup?",\"client_startup\":true":"")+",\"replay_seed\":"+std::to_string(s.replaySeed));
         if(!probe.empty()){
             if(probe=="true"||probe=="false")lua_pushboolean(L,probe=="true");
             else lua_pushinteger(L,std::atoi(probe.c_str()));

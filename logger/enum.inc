@@ -1,5 +1,5 @@
 // Data-only catalog. No service implementation or network access is loaded.
-struct ClassEntry { string_view name,parent; bool service; };
+struct ClassEntry { string_view name,parent; bool service,notCreatable; };
 struct EnumAlias {int group; string_view name; int item;};
 struct EnumEntry { string_view name; int value; };
 struct EnumType { string_view name; int first,count; };
@@ -168,7 +168,8 @@ void convertProperty(lua_State* L,const string& cls,string_view field,bool local
         }
         return;
     }
-    if(!local)return;
+    // Other primitives already went through scalarProperty in the setter.
+    if(!local || type=="string" || type=="bool" || type=="double" || type=="int" || type=="int64")return;
     // A simulated external result may still be a valid value at runtime.
     if(auto obj=object(L,3);obj && !session(L).classes.count(obj->id) &&
        !session(L).randoms.count(obj->id) && !session(L).signals.count(obj->id) &&

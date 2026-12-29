@@ -1,5 +1,5 @@
 namespace contentDigest {
-#ifdef LOGGER_ISOLATED
+#ifdef __linux__
 extern "C" {
 const char* gcry_check_version(const char*);
 int gcry_md_map_name(const char*);
@@ -40,7 +40,7 @@ int invoke(lua_State* L,string_view op,const string& call,const Sources& inputs)
     unsigned char result[32]{};
     unsigned count=name=="Md5"?16:name=="Sha1"?20:32;
     bool ok=false;
-#ifdef LOGGER_ISOLATED
+#ifdef __linux__
     for(const auto& a:algorithms)if(a.label==name && a.id && a.size==count){
         gcry_md_hash_buffer(a.id,result,data,n);ok=true;break;
     }

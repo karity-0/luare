@@ -1505,11 +1505,113 @@ assert(not pcall(make,1,2,3,4))"""
             self.assertEqual(len(warnings),6)
             self.assertIn("FrictionWeight value of 200",warnings[3]["code"])
 
+    def test_http_stub_loader(self):
+        import json, subprocess, sys, tempfile
+        from pathlib import Path
+        urls=["https://example.invalid/one","https://example.invalid/two"]
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            mapping=root/"map.json"
+            mapping.write_text(json.dumps(dict(zip(urls,["one.lua","two.lua"]))))
+            (root/"one.lua").write_text('loadstring(game:HttpGetAsync("'+urls[1]+'"))()')
+            (root/"two.lua").write_text('assert(io==nil and require==nil) print(729)')
+            source=b'loadstring(game:HttpGet("https://example.invalid/one"))()'
+            proc=subprocess.run([sys.executable,"-I",str(isolated.ROOT/"isolated.py"),"--stdin",
+                                 "--http-stubs",str(mapping)],input=source,capture_output=True,timeout=25)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            rows=list(map(json.loads,proc.stdout.splitlines()))
+            self.assertEqual(rows[-1]["requested_urls"],urls)
+            self.assertEqual([r["code"] for r in rows if r["event"]=="output"],["print(729)"])
+            self.assertEqual(sum(r.get("compiled") is True for r in rows),2)
+            self.assertNotIn(str(root).encode(),proc.stdout)
+            (root/"two.lua").write_bytes(b"x"*(1024*1024+1))
+            with self.assertRaises(ValueError):isolated.read_stubs(mapping)
+
+    def test_http_stub_boundaries(self):
+        for mapping in ({"file:///etc/passwd":b"x"},{"http://a":b"x"*(1024*1024+1)},
+                        {f"https://example.invalid/{i}":b"" for i in range(33)},
+                        {f"https://example.invalid/{i}":b"x"*(1024*1024) for i in range(5)}):
+            with self.assertRaises(ValueError):isolated.capture(b"",stubs=mapping)
+        rc,out=isolated.capture(b'''local url="https://example.invalid/key"
+assert(not pcall(game.HttpGet,game,url.."?different"))
+assert(not pcall(game.HttpPost,game,url,"body"))
+assert(game:HttpGet(url)==string.char(0,10,255))
+''',stubs={"https://example.invalid/key":bytes([0,10,255])})
+        self.assertEqual(rc,0,out[-500:])
+
+    def test_http_stub_request(self):
+        import json
+        url="https://example.invalid/test"
+        src=b'local r=request({Url="https://example.invalid/test"}) assert(r.Success and r.StatusCode==200 and r.Body=="ok")'
+        rc,out=isolated.capture(src,profile={"executor":"executor"},stubs={url:b"ok"})
+        self.assertEqual(rc,0,out[-600:])
+        rc,out=isolated.capture(src,profile={"executor":"executor"})
+        self.assertEqual(rc,1)
+        self.assertEqual(json.loads(out.splitlines()[-1])["requested_urls"],[url])
+        self.assertIn(b'"event":"blocked"',out)
+
+    def test_executor_sandbox(self):
+        plain=b"assert(getgenv==nil and writefile==nil and readfile==nil and request==nil)"
+        rc,out=isolated.capture(plain)
+        self.assertEqual(rc,0,out[-600:])
+        profile={"executor":"executor"}
+        rc,out=isolated.capture(b'''assert(getgenv().readfile==readfile)
+assert(not pcall(readfile,"/etc/passwd"))
+writefile("state","abc")
+assert(readfile("state")=="abc")
+assert(not pcall(request,{Url="https://example.invalid/"}))
+local full=string.rep("A",1024*1024)
+writefile("full",full)
+assert(readfile("full")==full)
+assert(not pcall(writefile,"big",string.rep("A",1024*1024+1)))
+''',profile=profile)
+        self.assertEqual(rc,0,out[-600:])
+        self.assertIn(b'"event":"blocked"',out)
+        rc,out=isolated.capture(b'assert(not pcall(readfile,"state"))',profile=profile)
+        self.assertEqual(rc,0,out[-600:])
+
+    def test_profile_file(self):
+        import json, subprocess, sys, tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"profile.json"
+            path.write_text('{"PlaceId":42,"PlayerName":"Test"}')
+            proc=subprocess.run([sys.executable,"-I",str(isolated.ROOT/"isolated.py"),"--stdin",
+                                 "--profile",str(path)],input=b'assert(game.PlaceId==42)',
+                                 capture_output=True,timeout=25)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            self.assertEqual(json.loads(proc.stdout.splitlines()[0])["profile"]["PlayerName"],"Test")
+            for bad in ('{"PlaceId":1,"PlaceId":2}'," "*4096+"{}","null"):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):isolated.read_profile(path)
+
+    def test_profile_validation(self):
+        for bad in ([], {"PlaceId":True},{"GameId":-1},{"UserId":2**53},{"PlayerName":""},
+                    {"PlayerName":"a/b"},{"JobId":"a"*129},{"executor":"other"},{"unknown":1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                isolated.capture(b"",profile=bad)
+
+    def test_profile(self):
+        import json
+        profile=dict(PlaceId=920587237,GameId=11111111111,PlayerName="Alice",
+                     UserId=5000000123,JobId="job-1",executor="plain")
+        rc,out=isolated.capture(b'''assert(game.PlaceId==920587237 and game.GameId==11111111111)
+local p=game.Players.LocalPlayer
+assert(game.JobId=="job-1" and p.Name=="Alice" and p.UserId==5000000123)''',profile=profile)
+        self.assertEqual(rc,0,out[-600:])
+        self.assertEqual(json.loads(out.splitlines()[0])["profile"],profile)
+
+    def test_custom_script_path(self):
+        rc,out=isolated.capture(b'''assert(debug.info(1,"s")=="Workspace.Tests.Main")
+assert(debug.traceback():find("Workspace.Tests.Main:2",1,true))
+assert(script:GetFullName()=="Workspace.Tests.Main")''',script_path="Workspace.Tests.Main")
+        self.assertEqual(rc,0,out[-600:])
+
     def test_script_identity(self):
         src=b"""local function origin() return debug.info(1,"s") end
 assert(typeof(script)=="Instance" and script.ClassName=="Script")
 assert(script:IsA("BaseScript") and script:isA("LuaSourceContainer"))
-assert(script:GetFullName()==origin() and script.Name==origin())
+assert(script:GetFullName()==origin() and origin()=="Workspace.Script" and script.Name=="Script")
 local initial=origin()
 local folder=Instance.new("Folder")
 assert(not pcall(function()folder.name="Group" end))

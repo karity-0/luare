@@ -1,18 +1,5 @@
 // Unpublished place, local data only. No access to remote storage, audio or test sessions.
 namespace localEndpoints {
-bool unavailable(string_view c){
-    for(auto name:{"TerrainIterateOperation","TerrainWriteOperation","TerrainModifyOperation","TerrainReadOperation",
-        "ExecutedRemoteCommand","MemoryStoreDistributedCounter","MLSession","NetworkReplicator","OpenCloudApiV1",
-        "ClientReplicator","ServerReplicator","NetworkClient","NetworkServer",
-        "Capture","ScreenshotCapture","VideoCapture","AdReward",
-        "PluginGui","QueueMessage","SensorBase","StandardQueue","TestExecutionContext","TextFilterResult",
-        "VideoSampler","WebSocketClient","WebStreamClient",
-        "DebuggerManager","ScriptDebugger","TextFilterTranslatedResult","ExplorerServiceVisibilityService",
-        "VoxelBuffer","Controller","DataStore","GlobalDataStore","OrderedDataStore","DataStoreKeyInfo","DataStorePages",
-        "Pages","MemoryStoreQueue","MemoryStoreHashMap","MemoryStoreSortedMap","Logger","TestCase","TestSuite",
-        "TestFailure","TestResult","TestRunResult"})if(c==name)return true;
-    return false;
-}
 bool controller(string_view c){
     return c=="HumanoidController" || c=="SkateboardController" || c=="VehicleController";
 }

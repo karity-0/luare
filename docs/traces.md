@@ -73,7 +73,7 @@ The model checks the GUI hierarchy and visibility flags. It does not test pixel 
 
 A linked input records an observed transfer. Nearby events alone do not establish a dependency. Missing branches, untracked values and sampled operations leave gaps. Generated code can contain placeholders.
 
-**Explore branches** runs a baseline and up to seven more isolated Luau workers with alternative seeds or scalar arguments. It has a 23-second budget. The export includes the primary stream and extra coverage. **Static paths** can show code that no trial reached.
+**Explore branches** runs a baseline and up to seven more isolated Luau workers within 23 seconds. Direct comparisons of PlaceId, GameId, JobId, player name and UserId with literals can supply a new profile for a fresh worker. Other trials vary seeds or scalar arguments. A transformed or ambiguous value is left alone. Clean and Analysis show the profile, observed conditions and outputs per run. The exported event stream belongs to the primary run. Separate trial observations and coverage are stored in its terminal exploration record. **Static paths** can show code that no trial reached.
 
 Use **Stop** to keep complete events received so far. **Export** saves the event stream. Reports can include source, URLs and literal values.
 

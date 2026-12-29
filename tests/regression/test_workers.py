@@ -49,6 +49,49 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(rows[-1]['comparison_total'],1100)
                 self.assertEqual(rows[-1]['comparison_unindexed']+sum(sum(s[-3:]) for s in rows[-1]['comparison_sites']),1100)
 
+    def test_profile_exploration(self):
+        source=b'if game.PlaceId == 920587237 then print("inside") else print("outside") end'
+        rc,raw=isolated.explore(source)
+        self.assertEqual(rc,0)
+        rows=list(map(json.loads,raw.splitlines()))
+        self.assertEqual([r["code"] for r in rows if r["event"]=="output"],['print("outside")'])
+        result=rows[-1]["exploration"]
+        self.assertTrue(result["added"])
+        self.assertLessEqual(len(result["attempts"]),7)
+        primary=result["primary"]
+        self.assertEqual(primary["profile"]["PlaceId"],0)
+        self.assertEqual(primary["conditions"][0]["result"],False)
+        trial=result["attempts"][0]
+        self.assertEqual(trial["profile"]["PlaceId"],920587237)
+        self.assertEqual(trial["seed"],rows[0]["replay_seed"])
+        self.assertEqual(trial["conditions"][0]["result"],True)
+        self.assertEqual(trial["conditions"][0]["predicate"],"game.PlaceId == 920587237")
+        self.assertEqual(result["added"][0]["observations"]["outputs"],['print("inside")'])
+
+    def test_profile_preserves_other_inputs(self):
+        source=b'if 1234==game.GameId and game.Players.LocalPlayer.Name=="Alice" then print(game.JobId) end'
+        rc,raw=isolated.explore(source,profile={"JobId":"original","PlaceId":987})
+        self.assertEqual(rc,0)
+        result=json.loads(raw.splitlines()[-1])["exploration"]
+        for t in result["attempts"]:
+            self.assertEqual(t["profile"]["PlaceId"],987)
+            self.assertEqual(t["profile"]["JobId"],"original")
+        self.assertTrue(any(r["observations"]["outputs"]==['print("original")'] for r in result["added"]))
+
+    def test_nested_profile_exploration(self):
+        rc,raw=isolated.explore(b'local p=game.Players.LocalPlayer; local id=p.UserId; if id>123 then if game.JobId=="blue" then print(p.Name) end end')
+        result=json.loads(raw.splitlines()[-1])["exploration"]
+        self.assertEqual(rc,0)
+        self.assertTrue(any(t["profile"]["UserId"]>123 and t["profile"]["JobId"]=="blue"
+                            for t in result["attempts"]))
+        self.assertTrue(any(r["observations"]["outputs"]==['print("Player")'] for r in result["added"]))
+
+    def test_unrelated_inputs_do_not_change_profile(self):
+        rc,raw=isolated.explore(b'local x=game.PlaceId+2 if x==22 then print("bad") end')
+        rows=list(map(json.loads,raw.splitlines()))
+        self.assertEqual(rc,0)
+        self.assertFalse(any(t.get("profile",{}).get("PlaceId") for t in rows[-1]["exploration"]["attempts"]))
+
     def test_reruns(self):
         _,data=isolated.explore(b'local a=... if a then print(1) else print(1) end')
         result=json.loads(data.splitlines()[-1])['exploration']

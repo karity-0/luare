@@ -8,11 +8,6 @@ constexpr Item children[]={
     {"Studio","Studio",false},{"TaskScheduler","Task Scheduler",false},
     {"UserGameSettings","GameSettings",true}
 };
-bool restricted(string_view cls){
-    if(cls=="GlobalSettings" || cls=="UserSettings" || cls=="GenericSettings" || cls=="SlimDebugSettings")return true;
-    for(auto& e:children)if(cls==e.cls)return true;
-    return false;
-}
 void create(lua_State* L,const char* cls,const char* name,const string& expr,int parent=0){
     makeObject(L,expr);
     auto obj=object(L,-1);

@@ -27,7 +27,12 @@ void init(lua_State* L,Object* o){
     // This virtual player has no linked account.
     lua_pushliteral(L,"en-us");put("LocaleId");
     lua_pushliteral(L,"");put("PartyId");
-    num("UserId",0);num("AccountAge",0);num("FollowUserId",0);
+    auto& s=session(L);
+    s.tree.at(o->id).name=s.profile.playerName;
+    lua_pushstring(L,s.profile.playerName.c_str());put("Name");
+    lua_pushstring(L,s.profile.playerName.c_str());put("DisplayName");
+    num("UserId",double(s.profile.userId));num("userId",double(s.profile.userId));
+    num("AccountAge",0);num("FollowUserId",0);
     flag("Neutral",true);flag("DataReady",false);
     flag("AutoJumpEnabled",true);flag("DevEnableMouseLock",true);
     pushDefaultEnum(L,"MembershipType","None");put("MembershipType");

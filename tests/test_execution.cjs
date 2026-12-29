@@ -59,11 +59,57 @@ try{
   assert.equal((object.match(/"Panel"/g)||[]).length,3);
   const loop=code(capture('local s=0 for i=1,3 do s+=i end print(s)'));
   assert(loop.includes('next index')&&loop.includes('false'));
+  const failure=capture('error("bad")',1);
+  assert(failure.at(-1).code.includes('Workspace.Script:1: bad'));
+  assert.equal(failure[0].script_path,'Workspace.Script');
   const err=code(capture('local function f() return {} end return f()(...)',1));
   assert(err.includes('return table (no metatable)')&&err.includes('call table (no metatable)'));
   const meta=code(capture('local t=setmetatable({},{__call=function()return 42 end}) print(t())'));
   assert(meta.includes('print(42)'));
   const long=code(capture('local n=0 for i=1,12000 do n+=i end local p=table.pack(print(n)) assert(p.n==0)'));
   assert(long.includes('sampled')&&long.includes('table.pack(print('));
+  const {readableTrace}=require('../ui/control.js');
+  const errors=capture(Array.from({length:46},()=> 'pcall(function() error("bad 22") end)').join('\n'));
+  const raw=JSON.stringify(errors), protectedRows=errors.filter(r=>r.event==='protected_error');
+  assert.equal(protectedRows.length,46);
+  const ranges=new WeakMap(), folded=readableTrace(protectedRows,ranges,errors);
+  assert.equal(folded.length,1);
+  assert.match(folded[0].text,/bad 22"  × 46$/);
+  assert.equal(ranges.get(folded[0].row).last,protectedRows.at(-1));
+  assert.equal(JSON.stringify(errors),raw);
+  const first=protectedRows[0];
+  for(const other of [{thread:2},{code:first.code.replace('22','23')},{code:first.code.replace('Workspace','Other')}]){
+    assert.equal(readableTrace([first,{...first,...other}],new WeakMap()).length,2);
+  }
+  const cleanRows=rows=>readableTrace(rows,new WeakMap()).map(b=>b.text).join('\n');
+  const writes=capture('for i=1,200 do workspace.Gravity=i end').filter(r=>r.event==='write');
+  assert.equal(writes.length,200);
+  assert.equal(cleanRows(writes),'for i = 1, 200 do  -- 관측한 반복을 요약함 × 200\n    workspace.Gravity = i\nend');
+  const waits=capture('for i=6,2,-2 do task.wait() workspace.Gravity=i end')
+    .filter(r=>['task_wait','task_resume','write'].includes(r.event));
+  assert.equal(cleanRows(waits),'for i = 6, 2, -2 do  -- 관측한 반복을 요약함 × 3\n    task.wait()\n    workspace.Gravity = i\nend');
+  for(const patch of [{code:'workspace.Gravity = 7'},{thread:2},{event:'output'},{stack_id:99}]){
+    assert(!cleanRows([writes[0],{...writes[1],...patch},writes[2]]).includes('for i'));
+  }
+  const hidden=[writes[0],{event:'source_load',compiled:true,code:'-- loaded'},...writes.slice(1,3)];
+  assert.equal(readableTrace(writes.slice(0,3),new WeakMap(),hidden).length,3);
+  // Non-arithmetic sequences retain every value and the same hidden-effect
+  // boundaries as arithmetic runs.
+  const irregular=[2,7,1,4,8].map((n,i)=>({...writes[0],stack_id:1,seq:i+1,code:'workspace.Gravity = '+n}));
+  assert.match(cleanRows(irregular),/ipairs\(\{2, 7, 1, 4, 8\}\)/);
+  const interrupted=[...irregular.slice(0,2),hidden[1],...irregular.slice(2)];
+  assert.equal(readableTrace(irregular,new WeakMap(),interrupted).length,5);
+  assert(!cleanRows(waits.slice(0,-1)).includes('for i'));
+  const report=cleanRows([{event:'error',code:'-- failed',requested_urls:['https://example.invalid/a']}]);
+  assert(report.includes('-- Requested URLs') && report.includes('https://example.invalid/a'));
+  const predicate="game.PlaceId == 920587237";
+  const explored=cleanRows([{event:'output',code:'print("outside")'},
+    {event:'return',code:'-- finished',exploration:{
+      primary:{seed:7,profile:{PlaceId:0},conditions:[{predicate,result:false}]},
+      attempts:[{seed:7,profile:{PlaceId:920587237},conditions:[{predicate,result:true}]}],
+      added:[{trial:1,observations:{outputs:['print("inside")']}}]}}]);
+  assert.match(explored,/Run 1.*"PlaceId":0.*\n-- game.PlaceId == 920587237 → false\n-- print\("outside"\)/);
+  assert.match(explored,/Run 2.*"PlaceId":920587237.*\n-- game.PlaceId == 920587237 → true\n-- print\("inside"\)/);
+  assert(!explored.split('\n').includes('print("inside")'));
   console.log('Execution views passed');
 }finally{fs.rmSync(dir,{recursive:true,force:true});}

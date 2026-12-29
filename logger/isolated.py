@@ -9,6 +9,93 @@ MAX=10*MIB
 # for the compact pass on compute-heavy Clean requests.
 CLEAN_INITIAL_STEPS=8_000_000
 READY=b'luaRE-isolated-v2\n'
+# Set once by the single-request CLI after worker verification. Every retry
+# must use the same chunk label, including compact and button traces.
+_script_path=None
+_profile=None
+
+_stubs=None
+
+def stub_frame(stubs):
+    import struct
+    if type(stubs) is not dict or len(stubs)>32:
+        raise ValueError("Expected at most 32 HTTP stubs")
+    parts=[struct.pack("<I",len(stubs))]
+    remaining=4*MIB
+    for url,body in stubs.items():
+        if (not isinstance(url,str) or not url.startswith(("https://","http://")) or
+                any(ord(c)<=32 or ord(c)==127 for c in url) or len(url.encode())>2048):
+            raise ValueError("Invalid stub URL")
+        if type(body) is not bytes or len(body)>min(MIB,remaining):
+            raise ValueError("HTTP stub byte limit")
+        remaining-=len(body)
+        key=url.encode()
+        parts.extend((struct.pack("<II",len(key),len(body)),key,body))
+    return b"".join(parts)
+
+
+def read_stubs(manifest):
+    # Local CLI only. Guest-supplied URLs are never used as paths.
+    def read(path,limit):
+        fd=os.open(path,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+        with os.fdopen(fd,"rb") as stream:
+            info=os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size>limit:
+                raise ValueError("Invalid or oversized HTTP stub file")
+            data=stream.read(limit+1)
+            if len(data)>limit:raise ValueError("HTTP stub byte limit")
+            return data
+    def unique(pairs):
+        result=dict(pairs)
+        if len(result)!=len(pairs):raise ValueError("Duplicate stub URL")
+        return result
+    path=Path(manifest)
+    paths=json.loads(read(path,128*1024).decode("utf8"),object_pairs_hook=unique)
+    if type(paths) is not dict:raise ValueError("Expected URL to file mapping")
+    stub_frame(dict.fromkeys(paths,b""))
+    stubs={}
+    remaining=4*MIB
+    for url,name in paths.items():
+        if not isinstance(name,str) or not name or name.startswith("//"):
+            raise ValueError("Expected local stub filename")
+        stubs[url]=read(path.parent/name,min(remaining,MIB))
+        remaining-=len(stubs[url])
+    return stubs
+
+
+def profile_args(profile):
+    """Validate before spawn. Only bounded scalar arguments cross into Luau."""
+    import re
+    flags={"PlaceId":"--place-id","GameId":"--game-id","UserId":"--user-id",
+           "PlayerName":"--player-name","JobId":"--job-id","executor":"--executor"}
+    if type(profile) is not dict or profile.keys()-flags.keys():
+        raise ValueError("Invalid environment profile keys")
+    args=[]
+    for key,value in profile.items():
+        if key in ("PlaceId","GameId","UserId"):
+            valid=type(value) is int and 0<=value<2**53
+        elif key=="executor":
+            valid=value in ("plain","executor")
+        else:
+            pattern=r"[A-Za-z0-9_]{1,32}" if key=="PlayerName" else r"[A-Za-z0-9_-]{0,128}"
+            valid=isinstance(value,str) and re.fullmatch(pattern,value)
+        if not valid:raise ValueError("Invalid environment profile field "+key)
+        args.extend((flags[key],str(value)))
+    return args
+
+
+def read_profile(path):
+    with Path(path).open('rb') as stream:
+        raw=stream.read(4097)
+    if len(raw)>4096:raise ValueError("Profile exceeds 4096 bytes")
+    def unique(pairs):
+        obj=dict(pairs)
+        if len(obj)!=len(pairs):raise ValueError("Duplicate profile key")
+        return obj
+    profile=json.loads(raw.decode("utf8"),object_pairs_hook=unique)
+    profile_args(profile)
+    return profile
+
 
 
 def await_isolation(selector, child, deadline):
@@ -28,12 +115,28 @@ def await_isolation(selector, child, deadline):
     return True
 
 
-def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None):
+def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None, script_path=None, profile=None, stubs=None):
     if binary not in ('logger-linux','logger53-linux'):
         raise ValueError('Unknown isolated worker')
     if len(data)>MAX:
         raise ValueError('input limit')
     args=[ROOT/'.build'/binary,'trace','-','--json','--summary','--limit',str(limit)]
+    if stubs is None:stubs=_stubs
+    if stubs is not None:
+        if binary!='logger-linux':raise ValueError("Stubs require Luau")
+        data=stub_frame(stubs)+data
+        args.append("--stub-input")
+    if profile is None:profile=_profile
+    if profile is not None:
+        if binary!='logger-linux':raise ValueError('Profiles require Luau')
+        args.extend(profile_args(profile))
+    if script_path is None:script_path=_script_path
+    if script_path is not None:
+        if (binary!='logger-linux' or not isinstance(script_path,str) or not script_path
+            or len(script_path.encode())>128 or script_path.count('.')>15 or '' in script_path.split('.')
+            or any(c in ':/\\' or ord(c)<32 or ord(c)==127 for c in script_path)):
+            raise ValueError('Invalid Luau script path')
+        args.extend(('--script-path',script_path))
     if ui_choice is not None:
         if not local_source or type(ui_choice) is not int or not 0<ui_choice<2**31:
             raise ValueError('invalid UI signal')
@@ -802,17 +905,72 @@ def observations(records, *, indexed=None):
     return summary,marks
 
 
-def explore(data):
+def profile_conditions(records):
+    """Only direct, complete reads compared with one literal are replayable."""
+    import re
+    by_seq={r.get('seq'):r for r in records if r.get('profile_field')}
+    profile=records[0].get('profile',{})
+    seen=set()
+    for row in records:
+        if row.get('event')!='condition' or type(row.get('result')) is not bool:continue
+        if any(row.get(k) for k in ('inputs_partial','expression_partial','key_dependency','numeric_for')):continue
+        ids=row.get('inputs',[])
+        if len(ids)!=1 or ids[0] not in by_seq:continue
+        read=by_seq[ids[0]]
+        field=read['profile_field']
+        path=row.get('input_expression','')
+        if (not path or field not in profile or read.get('thread')!=row.get('thread') or
+                read.get('code')!='do local _ = '+path+' end'):continue
+        operand,sep,actual=row.get('values','').partition(' = ')
+        if not sep or len(operand)>256 or actual!=json.dumps(profile[field]):continue
+        predicate=row.get('predicate','')
+        pair=re.fullmatch(r'(\S+) (==|~=|<=|>=|<|>) (\S+)',predicate)
+        if not pair:continue
+        left,operator,right=pair.groups()
+        if left==operand:literal=right
+        elif right==operand:
+            literal=left
+            operator={'<':'>','>':'<','<=':'>=','>=':'<=','==':'==','~=':'~='}[operator]
+        else:continue
+        if not re.fullmatch(r'-?[0-9]{1,16}|"[a-zA-Z0-9_-]{0,128}"',literal):continue
+        value=json.loads(literal)
+        if type(value)!=type(profile[field]):continue
+        key=field,operator,value,row['result']
+        if key in seen:continue
+        seen.add(key)
+        yield dict(field=field,operator=operator,constant=value,predicate=predicate,
+                   result=row['result'],line=row.get('line'),seq=row.get('seq'))
+        if len(seen)>=32:return
+
+
+def alternate_value(condition):
+    value=condition['constant']
+    op=condition['operator']
+    result=condition['result']
+    if op in ('==','~='):
+        if result==(op=='~='):return value
+        if isinstance(value,str):return 'Other' if value!='Other' else 'Player'
+        return 0 if value else 1
+    if type(value) is not int:return None
+    if op=='<':return value if result else value-1
+    if op=='<=':return value+1 if result else value
+    if op=='>':return value if result else value+1
+    if op=='>=':return value-1 if result else value
+
+
+def explore(data, *, profile=None):
     """Separate workers, one primary event stream, bounded coverage deltas."""
     deadline=time.monotonic()+23
     seed=int.from_bytes(os.urandom(6),'little')
-    rc,raw=capture(data,replay_seed=seed,deadline_cap=deadline,static_plan=True,local_source=True)
+    rc,raw=capture(data,replay_seed=seed,deadline_cap=deadline,static_plan=True,local_source=True,profile=profile)
     lines=raw.splitlines()
     if not lines:return rc,raw
     attempts=[]
     extra=[]
+    base_profile=json.loads(lines[0]).get('profile',{})
+    primary_run=dict(profile=base_profile,seed=seed,conditions=[])
     def finish(reason,covered=False):
-        metadata=dict(attempts=attempts,added=extra,stop=reason,static_sites_covered=covered)
+        metadata=dict(primary=primary_run,attempts=attempts,added=extra,stop=reason,static_sites_covered=covered)
         if len(raw)>10*MIB:
             out=with_header(raw,exploration_stop=reason)
         else:
@@ -832,6 +990,7 @@ def explore(data):
     def risky(records):
         return any(r['event'] in ('blocked','task_error','callback_error','limit') for r in records)
     records=list(map(json.loads,lines))
+    primary_run['conditions']=list(profile_conditions(records))
     if risky(records):return finish('primary blocked or callback failure')
     base_index=end.get('ir_index')
     bitmap=indexed_visits(base_index) if base_index else None
@@ -856,6 +1015,21 @@ def explore(data):
         for f in static.get('functions',[]) for op in f['ops'])
     planned=[]
     tried=set()
+    profiles=[]
+    queued={tuple(sorted(base_profile.items()))}
+    def schedule_profiles(conditions,current,arg,replay):
+        for c in conditions:
+            value=alternate_value(c)
+            if value is None:continue
+            candidate={**current,c['field']:value}
+            key=tuple(sorted(candidate.items()))
+            if key in queued:continue
+            try:profile_args(candidate)
+            except ValueError:continue
+            queued.add(key)
+            profiles.append((candidate,arg,replay))
+            if len(profiles)>=7:break
+    schedule_profiles(primary_run['conditions'],base_profile,None,seed)
     def schedule(records):
         # Try comparison constants and their neighbours, never evaluate text.
         if not vararg:return
@@ -883,13 +1057,18 @@ def explore(data):
         for i in range(1,8):planned.append((None,i if seed!=i else 8))
         if vararg:planned.insert(2,(None,9))
     size=0
-    while planned and len(attempts)<7 and time.monotonic()+0.2<deadline:
-        arg,replay=planned.pop(0)
-        tried.add(arg)
-        trial=dict(arg=arg,seed=replay,trial=len(attempts)+1,retained=False)
+    while (profiles or planned) and len(attempts)<7 and time.monotonic()+0.2<deadline:
+        if profiles:
+            current_profile,arg,replay=profiles.pop(0)
+        else:
+            current_profile=base_profile
+            arg,replay=planned.pop(0)
+            tried.add(arg)
+        trial=dict(arg=arg,seed=replay,trial=len(attempts)+1,retained=False,
+                   profile=current_profile,conditions=[])
         attempts.append(trial)
         try:
-            code,buf=capture(data,limit=2000000,replay_seed=replay,probe_arg=arg,local_source=True,
+            code,buf=capture(data,limit=2000000,replay_seed=replay,probe_arg=arg,local_source=True,profile=current_profile,
                              deadline_cap=min(deadline,time.monotonic()+2.5))
         except (ValueError,TimeoutError,subprocess.TimeoutExpired):
             trial.update(status='budget',reason='worker budget')
@@ -904,6 +1083,7 @@ def explore(data):
             if code==3:break
             continue
         other=list(map(json.loads,buf.splitlines()))
+        if other:trial['conditions']=list(profile_conditions(other))
         if not other or other[-1].get('event')!='return' or risky(other):
             trial.update(status='skipped',reason='blocked or incomplete')
             continue
@@ -931,6 +1111,7 @@ def explore(data):
             if shared:
                 fragment['index_coverage']={k:archive[k] for k in ('coverageBytes','visits')}
             else:fragment['ir_index']=archive
+        if current_profile!=base_profile:fragment['profile_trial']=True
         fragment.update(trial=len(attempts),observations=observed)
         cost=len(json.dumps(fragment))
         if size+cost>2*MIB:
@@ -943,8 +1124,9 @@ def explore(data):
         if shared:bitmap|=current
         if shared or not (base_index or archive):seen.update(covered)
         edges.update(new)
+        schedule_profiles(trial['conditions'],current_profile,arg,replay)
         schedule(other)
-    stop=('inputs exhausted' if not planned else 'trial limit' if len(attempts)>=7 else 'deadline')
+    stop=('inputs exhausted' if not (planned or profiles) else 'trial limit' if len(attempts)>=7 else 'deadline')
     if attempts and attempts[-1]['reason'] in ('worker budget','retention limit'):stop=attempts[-1]['reason']
     if attempts and attempts[-1].get('exit')==3:stop='worker limit'
     return finish(stop,bool(not window and reachable_candidates and reachable_candidates<=seen))
@@ -960,6 +1142,27 @@ if __name__=='__main__':
             sys.exit('Invalid Luau replay seed')
         seed=int(value[0])
     verify(binary)
+    if '--http-stubs' in sys.argv[2:]:
+        values=sys.argv[sys.argv.index('--http-stubs',2)+1:][:1]
+        if binary!='logger-linux' or len(values)!=1 or sys.argv.count('--http-stubs')!=1:
+            sys.exit('Invalid HTTP stub manifest')
+        try:_stubs=read_stubs(values[0])
+        except (OSError,ValueError,RecursionError) as exc:sys.exit(f'Invalid HTTP stubs. {exc}')
+    if '--profile' in sys.argv[2:] or '--profile-json' in sys.argv[2:]:
+        flag='--profile' if '--profile' in sys.argv[2:] else '--profile-json'
+        values=sys.argv[sys.argv.index(flag,2)+1:][:1]
+        if (binary!='logger-linux' or len(values)!=1 or
+            sys.argv.count('--profile')+sys.argv.count('--profile-json')!=1):
+            sys.exit('Invalid Luau environment profile')
+        try:
+            _profile=read_profile(values[0]) if flag=='--profile' else json.loads(values[0])
+            profile_args(_profile)
+        except (OSError,ValueError,RecursionError) as exc:
+            sys.exit(f'Invalid profile. {exc}')
+    if '--script-path' in sys.argv[2:]:
+        values=sys.argv[sys.argv.index('--script-path',2)+1:][:1]
+        if len(values)!=1 or sys.argv.count('--script-path')!=1:sys.exit('Invalid Luau script path')
+        _script_path=values[0]
     if sys.argv[1]=='--stdin':
         data=sys.stdin.buffer.read(MAX+1)
         if '--explore' in sys.argv:

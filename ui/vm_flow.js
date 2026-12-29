@@ -231,6 +231,7 @@ function exploredTrace(rows){
   if(!Array.isArray(added)||!added.length||added.length>7)return null;
   const reports=[rows];
   for(const item of added){
+    if(item?.profile_trial)continue;
     if(item?.trace_ir){
       const header={...rows[0],run_id:rows[0].run_id?rows[0].run_id+'/trial/'+item.trial:undefined};
       reports.push([header,{event:'return',trace_ir:item.trace_ir}]);
@@ -334,6 +335,7 @@ function renderVMWindow(rows,{graph,prior,index,total},budget){
   if(!graph.partial&&Array.isArray(added)){
     const signatures=new Map(steps.filter(s=>!Array.isArray(s.fetch.value)).map(s=>[s.address,s.fetch.value]));
     for(const alt of added.slice(0,7)){
+      if(alt?.profile_trial)continue;
       const peer=liftVMFlow(alt?.vm_ir).find(g=>g.first.pc===first.pc&&g.first.proto===first.proto);
       if(!peer||peer.partial||peer.start!==1||alt.vm_ir.windows?.length)continue;
       const common=peer.steps.filter(s=>signatures.has(s.address));

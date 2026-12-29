@@ -58,23 +58,66 @@ function readableTrace(rows, ranges, source=rows, nested=false){
   const rename=text=>!aliases.size?text:text.replace(/"(?:\\.|[^"\\])*(?:"|$)|--.*|[A-Za-z_]\w*/g,
     (id,pos)=>aliases.has(id) && !/[.:]/.test(text[pos-1]||'')?aliases.get(id):id);
   const safe=r=>r && !r.external && !r.stack_omitted && r.code.length<=1024 && !/[\r\n\u2028\u2029]/.test(r.code);
+  // Only the location prefix varies. Numbers in the message are significant.
+  const errorKey=r=>r.event==='protected_error' && r.code.startsWith('-- protected error: ') &&
+    r.code.replace(/^(-- protected error: "[^":\r\n]+:)\d+:/,'$1*:');
+  // Keep hidden effects (for example a source load) as boundaries.
+  const group=new WeakMap();
+  let segment=0;
+  for(const r of source){
+    if(!['write','task_wait','task_resume','calculation','condition','condition_limit','step',
+         'branch_summary','line_summary','call_summary'].includes(r.event))++segment;
+    group.set(r,segment);
+  }
+  function repeatedWrites(i){
+    const first=rows[i], wait=first.event==='task_wait', width=wait?3:1;
+    if(!wait && first.event!=='write')return;
+    if(wait && !/^task\.wait\((?:\d+(?:\.\d+)?)?\)$/.test(first.code))return;
+    let count=0, target, start, last, step;
+    for(let j=i;j+width<=rows.length;j+=width){
+      const batch=rows.slice(j,j+width);
+      if(!batch.every((r,k)=>adjacent(first,r) && group.get(r)===group.get(first) &&
+          r.stack_id===rows[i+k].stack_id && r.line===rows[i+k].line && !r.timed_out && !r.action))break;
+      if(wait && (batch[0].event!=='task_wait' || batch[0].code!==first.code ||
+          batch[1].event!=='task_resume' || batch[1].code!=='-- thread '+first.thread+' resumed'))break;
+      const write=batch.at(-1);
+      const m=write.event==='write' && /^([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+) = (-?\d+(?:\.\d+)?)$/.exec(write.code);
+      if(!m || count && target!==m[1])break;
+      const n=Number(m[2]);
+      if(String(n)!==m[2] || Math.abs(n)>Number.MAX_SAFE_INTEGER)break;
+      if(!count){target=m[1];start=n;}
+      else if(count===1)step=n-start;
+      else if(n-last!==step || start+step*count!==n)break;
+      last=n;
+      ++count;
+    }
+    if(count<3)return;
+    const variable=target.startsWith('i.')?'index':'i';
+    const header=step?variable+' = '+start+', '+last+(step===1?'':', '+step):(target.startsWith('_.')?'index':'_')+' = 1, '+count;
+    const text='for '+header+' do  -- 관측한 반복을 요약함 × '+count+'\n'+
+      (wait?'    '+first.code+'\n':'')+'    '+target+' = '+(step?variable:start)+'\nend';
+    return {text,end:i+count*width-1};
+  }
   const adjacent=(a,b)=>safe(a)&&safe(b)&&a.thread===b.thread;
   for(let i=0;i<rows.length;){
     const first=rows[i], next=rows[i+1];
     let end=i,row=first,text=row.code;
-    if(adjacent(first,next)){
+    const loop=repeatedWrites(i);
+    if(loop){text=loop.text;end=loop.end;}
+    else if(adjacent(first,next)){
       const lookup=first.event==='read' && read.exec(first.code);
       const invoke=lookup && next.event==='call' && call.exec(next.code);
       const value=first.event==='call' && ctor.exec(first.code);
       const assign=value && next.event==='write' && write.exec(next.code);
       const series=first.event==='write'&&first.stack_id&&numericWrite.exec(first.code);
-      if(series&&!/^(?:_|observedValue|ipairs)\./.test(series[1])){
+      if(series&&!first.action&&!first.timed_out&&!/^(?:_|observedValue|ipairs)\./.test(series[1])){
         // Display every recorded value, including repeats. No inferred
         // increment, intermediate value or loop count is synthesized.
         const values=[series[2]];
         for(let j=i+1;j<rows.length&&values.length<24;j++){
           const r=rows[j];
-          if(!adjacent(first,r)||r.event!=='write'||r.line!==first.line||
+          if(!adjacent(first,r)||r.event!=='write'||r.line!==first.line||r.action||r.timed_out||
+              group.get(r)!==group.get(first)||
               r.stack_id!==first.stack_id||r.seq!==first.seq+values.length)break;
           const m=numericWrite.exec(r.code);
           if(!m||m[1]!==series[1])break;
@@ -126,6 +169,10 @@ function readableTrace(rows, ranges, source=rows, nested=false){
           end=j-1;
           text='task.wait()  -- '+((j-i)/2)+' recorded waits on thread '+first.thread;
         }
+      }else if(errorKey(first)){
+        const key=errorKey(first);
+        while(adjacent(first,rows[end+1]) && errorKey(rows[end+1])===key)++end;
+        if(end>i)text+='  × '+(end-i+1);
       }else if(['coroutine_resume','protected_error','task_resume'].includes(first.event) &&
                text.startsWith('-- ') && first.line===next.line){
         while(adjacent(first,rows[end+1]) && rows[end+1].line===first.line &&
@@ -144,6 +191,30 @@ function readableTrace(rows, ranges, source=rows, nested=false){
         prev.thread!==first.thread && !first.event.startsWith('task_')))text='\n'+text;
     blocks.push({row,text});
     i=end+1;
+  }
+  const terminal=source.at(-1);
+  const exploration=terminal?.exploration;
+  if(exploration?.primary && Array.isArray(exploration.attempts)){
+    const lines=[];
+    const comment=value=>'-- '+String(value).slice(0,1024).replace(/[\r\n\u2028\u2029]/g,' ');
+    for(const [id,run] of [exploration.primary,...exploration.attempts.slice(0,7)].entries()){
+      if(!run?.profile)continue;
+      lines.push(comment('Run '+(id+1)+' · seed '+run.seed+' · argument '+(run.arg??'none')+' · '+JSON.stringify(run.profile)));
+      if(Array.isArray(run.conditions))for(const c of run.conditions.slice(0,32))
+        if(typeof c?.predicate==='string' && typeof c.result==='boolean')
+          lines.push(comment(c.predicate+' → '+c.result));
+      const outputs=id===0?source.filter(r=>r.event==='output').map(r=>r.code):
+        Array.isArray(exploration.added)?exploration.added.find(f=>f?.trial===id)?.observations?.outputs:null;
+      if(Array.isArray(outputs))for(const value of outputs.slice(0,16))lines.push(comment(value));
+      else if(run.reason)lines.push(comment(run.reason));
+    }
+    if(lines.length)blocks.push({row:terminal,text:lines.join('\n')});
+  }
+  if(Array.isArray(terminal?.requested_urls)){
+    const urls=terminal.requested_urls.slice(0,64).filter(u=>typeof u==='string' && u.length<=2048);
+    const lines=urls.map(u=>'-- '+JSON.stringify(u).replace(/[\u2028\u2029]/g,' '));
+    if(terminal.urls_clipped)lines.push('-- More URLs omitted');
+    if(lines.length)blocks.push({row:terminal,text:'-- Requested URLs\n'+lines.join('\n')});
   }
   if(offer){
     // Replay effects have their own thread and stack identifiers. Link the

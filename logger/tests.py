@@ -11,6 +11,78 @@ EXE = ROOT / ".build/native" / ("karity-logger.exe" if os.name == "nt" else "kar
 
 
 class LoggerTests(unittest.TestCase):
+    def test_instance_creation_catalog(self):
+        self.trace("""
+local parent=Instance.new("Folder")
+for _,class in ipairs({"qwzx123","BasePart","Players","ServiceProvider","part"}) do
+    local ok,err=pcall(Instance.new,class,parent)
+    assert(not ok and err=='Unable to create an Instance of type "'..class..'"',tostring(err))
+end
+assert(#parent:GetChildren()==0)
+assert(Instance.new("Part",parent):IsA("BasePart"))
+local ok,err=pcall(Instance.new,"Player")
+assert(not ok and err:find("WritePlayer",1,true))
+""")
+
+    def test_primitive_defaults(self):
+        self.trace("""
+assert(type(workspace.DistributedGameTime)=="number" and workspace.DistributedGameTime==0)
+assert(type(game.CreatorId)=="number" and game.CreatorId==0)
+workspace.Gravity=77
+assert(workspace.Gravity==77)
+""")
+        modeled=[r["code"] for r in self.rows if r.get("modeled") is True]
+        for field in ("DistributedGameTime","CreatorId"):
+            self.assertEqual(sum(field in code for code in modeled),2)
+        self.assertFalse(any("Gravity" in code for code in modeled))
+
+    def test_primitive_catalog(self):
+        import re
+        data=(ROOT/"api_data.inc").read_text(encoding="utf8")
+        def table(name):
+            return data.split(name+"[]={",1)[1].split("};",1)[0]
+        kinds={"double":"number","int":"number","int64":"number","float":"number",
+               "bool":"boolean","string":"string"}
+        rules=re.findall(r'\{"([^"]+)","(\w+)",',table("propertyRules"))
+        props=dict(re.findall(r'\{"([^"]+)","([^"]+)"\}',table("propertyTypes")))
+        declared={key:t for key,t in rules if t in kinds}
+        self.assertEqual(set(declared.values()),set(kinds))
+        missing=[key for key,t in declared.items() if props.get(key)!=t]
+        self.assertEqual(len(missing),0,missing[:10])
+
+        # Check every accessible class in batches below the worker event limits.
+        classes=re.findall(r'\{"(\w+)","\w*",(true|false),(true|false)\}',table("classesDB"))
+        groups={}
+        for key,t in props.items():
+            if t in kinds:
+                cls,field=key.split(".",1)
+                groups.setdefault(cls,[]).append((field,kinds[t]))
+        cases=[]
+        for cls,service,blocked in classes:
+            if cls not in groups:
+                continue
+            if cls=="DataModel":expr="game"
+            elif cls=="Player":expr="game.Players.LocalPlayer"
+            elif service=="true":expr=f'game:GetService("{cls}")'
+            elif blocked=="false":expr=f'Instance.new("{cls}")'
+            else:continue
+            fields=",".join('{"'+f+'","'+t+'"}' for f,t in groups[cls])
+            cases.append(f'check(function() return {expr} end,{{{fields}}})')
+        self.assertGreater(len(cases),100)
+        for i in range(0,len(cases),12):
+            self.trace("""
+local function check(create,fields)
+    local ok,obj=pcall(create)
+    if not ok then return end
+    for _,pair in ipairs(fields) do
+        local readable,v=pcall(function() return obj[pair[1]] end)
+        if readable then
+            assert(type(v)==pair[2],obj.ClassName.."."..pair[1].." got "..type(v))
+        end
+    end
+end
+"""+"\n".join(cases[i:i+12]))
+
     def test_client_registry(self):
         rows=self.trace((ROOT / "test_registry_test.luau").read_text(encoding="utf8"),"--client-startup")
         self.assertIn('print("registry ok")',rows)
@@ -35,6 +107,15 @@ class LoggerTests(unittest.TestCase):
     def test_camera_controls(self):
         rows=self.trace((ROOT / "camera_controls_test.luau").read_text(encoding="utf8"))
         self.assertIn('print("QA", "orbit ok")',rows)
+
+    def test_empty_sha1(self):
+        self.trace("""
+local e=game:GetService("EncodingService")
+local digest=e:ComputeStringHash("",Enum.HashAlgorithm.Sha1)
+local hex=digest:gsub(".",function(c) return string.format("%02x",string.byte(c)) end)
+assert(hex=="da39a3ee5e6b4b0d3255bfef95601890afd80709")
+assert(buffer.tostring(e:ComputeBufferHash(buffer.create(0),Enum.HashAlgorithm.Sha1))==digest)
+""")
 
     def test_content_digest(self):
         rows=self.trace((ROOT / "content_digest_test.luau").read_text(encoding="utf8"))
@@ -902,11 +983,42 @@ assert(not pcall(make,1,2,3,4))""")
         self.assertIn("Density value of -10",warnings[0]["code"])
         self.assertIn("AcousticAbsorption value of 2",warnings[-1]["code"])
 
+    def test_executor_sandbox(self):
+        self.trace("assert(getgenv==nil and readfile==nil and writefile==nil and request==nil)")
+        self.trace("""
+assert(getgenv().request==request and type(request)=="function")
+assert(not pcall(readfile,"/etc/passwd"))
+writefile("a", "one")
+writefile("a", "two"..string.char(0))
+assert(readfile("a")=="two"..string.char(0))
+assert(not pcall(request,{Url="https://example.invalid/"}))
+""","--executor","executor")
+        self.trace('assert(not pcall(readfile,"a"))',"--executor","executor")
+
+    def test_environment_profile(self):
+        self.trace("""
+assert(game.PlaceId==920587237 and game.GameId==11111111111 and game.JobId=="job-1")
+local p=game.Players.LocalPlayer
+assert(p.Name=="Alice" and p.UserId==5000000123 and game.Players.Alice==p)
+assert(game.Players:GetPlayerByUserId(p.UserId)==p)
+""","--place-id","920587237","--game-id","11111111111","--job-id","job-1",
+                   "--player-name","Alice","--user-id","5000000123","--executor","executor")
+        self.assertEqual(self.rows[0]["profile"],dict(PlaceId=920587237,GameId=11111111111,
+            JobId="job-1",PlayerName="Alice",UserId=5000000123,executor="executor"))
+
+    def test_custom_script_path(self):
+        self.trace("""
+assert(script:GetFullName()=="Workspace.My Folder.Test" and script.Name=="Test")
+local ok,err=pcall(function() error("bad") end)
+assert(not ok and err=="Workspace.My Folder.Test:3: bad",err)
+""","--script-path","Workspace.My Folder.Test")
+        self.assertEqual(self.rows[0]["script_path"],"Workspace.My Folder.Test")
+
     def test_script_identity(self):
         self.trace("""assert(debug==nil)
 assert(typeof(script)=="Instance" and script.ClassName=="Script")
 assert(script:IsA("BaseScript") and script:isA("LuaSourceContainer"))
-assert(script:GetFullName()=="input" and script.Name=="input")
+assert(script:GetFullName()=="Workspace.Script" and script.Name=="Script" and script.Parent==workspace)
 local folder=Instance.new("Folder")
 assert(not pcall(function()folder.name="Group" end))
 assert(not pcall(function()script.parent=folder end))
@@ -2063,7 +2175,7 @@ return "root" """)
         self.assertEqual(self.trace("error('should not run')", mode="check"), ["-- compile OK"])
         for mode in ("check", "trace"):
             error = self.trace("local =", mode=mode, status=1)
-            self.assertIn("input:1:", error[0])
+            self.assertIn("Workspace.Script:1:", error[0])
 
     def test_demo(self):
         text = self.trace((ROOT / "examples/demo.luau").read_text())

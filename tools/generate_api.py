@@ -21,7 +21,8 @@ def generate(source):
         parent=row["Superclass"]
         parent="" if parent=="<<<ROOT>>>" else name(parent)
         service="true" if "Service" in row.get("Tags",[]) else "false"
-        out.append('    {"%s","%s",%s},'%(name(row["Name"]),parent,service))
+        not_creatable="true" if "NotCreatable" in row.get("Tags",[]) else "false"
+        out.append('    {"%s","%s",%s,%s},'%(name(row["Name"]),parent,service,not_creatable))
     out+=['};','static constexpr EnumEntry itemsDB[]={']
     enums=[]
     offset=0
@@ -159,7 +160,7 @@ def generate(source):
                     if declared not in enum_names:
                         raise ValueError(declared)
                     declared="Enum."+declared
-                elif declared not in values and declared!="float":
+                elif declared not in values and kind["Category"]!="Primitive":
                     continue
                 field=member["Name"]
                 if not field or not field.isascii() or not field.isprintable() or "." in field:

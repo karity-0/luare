@@ -186,6 +186,9 @@ const {chromium}=require('playwright-core'), assert=require('assert');
    await p.waitForSelector('.recovery-line');
    const text=await p.innerText('.recovery');
    assert(text.includes('local y = if')&&text.includes('Mixed')&&text.includes('Data flow'),text);
+   const combined=await p.innerText('#analysis-content');
+   assert(combined.includes('"PlaceId":12')&&combined.includes('"PlaceId":34'));
+   assert(combined.includes('trial only')&&!text.includes('trial only'));
    assert(await p.locator('.recovery').evaluate(el=>el.scrollWidth<=el.clientWidth));
    if(process.env.LUARE_RECOVERY_SCREENSHOT)
      await p.locator('#analysis-overview').screenshot({path:process.env.LUARE_RECOVERY_SCREENSHOT});

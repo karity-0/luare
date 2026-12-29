@@ -609,7 +609,8 @@ const Analysis=(()=>{
       const openIndex=trialIndex&&!invalidRun?()=>openTraceIndex(trialIndex):undefined;
       related.push({id:run+'/trial/'+(i+1),kind:'separate worker',status:t?.status,partialIR,openIndex,
         reason:t?.reason||(fragment?'retained':'no detail saved'),changes:list(t?.changes),
-        retained:!!fragment,observations:fragment?.observations,seed:t?.seed,arg:t?.arg});
+        retained:!!fragment,observations:fragment?.observations,seed:t?.seed,arg:t?.arg,
+        profile:t?.profile,conditions:list(t?.conditions).slice(0,32)});
       if(t?.retained!=null&&!!t.retained!==!!fragment)conflict('retention mismatch',null,i+1);
     }
     for(const k of ['effects_retry','compact_retry','prior_compact_retry','approximate_run','opaque_retry']){
@@ -675,7 +676,8 @@ const Analysis=(()=>{
     const recorded=!invalidRun&&!render?observedResult(rows,execution,runtime):null;
     return {run,runtime,linked,partial,stages,diagnostics,evidence,order,visits,detailOrder,sites,blocks,render,definitions,segments,indexIR,related,mapped,parts,priorParts,checks,observedResult:recorded,
       status:tail.event,stop:tail.exploration?.stop,engine:head.engine_version||'unknown',
-      settings:{isolation:head.isolation,optimization:head.optimization,seed:head.replay_seed,
+      conditions:list(tail.exploration?.primary?.conditions).slice(0,32),
+      settings:{profile:head.profile,isolation:head.isolation,optimization:head.optimization,seed:head.replay_seed,
         effects:head.effects_only,compact:head.compact,mode:head.capture_mode},
       usage:{events:rows.length,steps:tail.observed_steps??tail.detail_trace?.steps,ms:head.elapsed_ms},
       counts:{total:tail.comparison_total??(sites.every(s=>s.total!=null)&&sites.length?sites.reduce((n,s)=>n+s.total,0):null),

@@ -267,6 +267,14 @@ const Overview=(()=>{
       }
     }
   }
+  function showInputs(profile,conditions,seed,arg){
+    if(!profile)return;
+    make('pre','Seed '+seed+' · argument '+(arg??'none')+'\n'+JSON.stringify(profile).slice(0,1024));
+    for(const c of conditions||[]){
+      if(typeof c?.predicate==='string' && typeof c.result==='boolean')
+        make('div',c.predicate.slice(0,512)+' → '+c.result);
+    }
+  }
   function draw(){
     panel.replaceChildren();panel.scrollTop=0;
     actions.forEach((b,i)=>b.setAttribute('aria-pressed',String(tabs[i]===selected)));
@@ -350,9 +358,13 @@ const Overview=(()=>{
       }
       for(const [i,r] of data.runs.entries()){
         make('h3','Run '+(i+1)+'  ·  '+r.status+(r.changes.length?'  ·  '+r.changes.join(', '):''));
+        showInputs(r.settings.profile,r.conditions,r.settings.seed);
         make('pre',r.outputs.slice(0,32).join('\n'));
         for(const other of r.related){
           make('div',other.kind+' · '+other.status+' · '+other.reason+' '+(other.changes||[]).join(', '));
+          showInputs(other.profile,other.conditions,other.seed,other.arg);
+          if(Array.isArray(other.observations?.outputs))
+            make('pre',other.observations.outputs.slice(0,16).join('\n'));
           if(other.observations)make('pre',JSON.stringify(other.observations).slice(0,4096));
           if(other.openIndex){
             const button=make('button','Open trial IR');

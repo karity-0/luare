@@ -184,6 +184,13 @@ def main(native_trace=False):
                 trace=luau_backend.collect(source.encode("utf-8"),"trace",summary=name!="native-flow")
                 if trace["exit"]!={"native-limit":3,"native-fragments":1}.get(name,0):
                     raise AssertionError("Native fixture failed")
+                if name=="native-recovery":
+                    # Both panels must coexist when a stored report has trial metadata.
+                    trace["events"][0].update(profile={"PlaceId": 12}, replay_seed=7)
+                    trace["events"][-1]["exploration"] = dict(
+                        primary={"conditions": []},
+                        attempts=[dict(seed=7, profile={"PlaceId": 34}, retained=True, status="return")],
+                        added=[dict(trial=1, profile_trial=True, observations={"outputs": ['print("trial only")']})])
                 if name=="native-limit":
                     # Synthetic fields for imported Linux reports in the Windows browser test.
                     trace["events"][0]["compact_retry"]=dict(steps=123,status="limit",angle_sqrt="float32",vm_depth=3,protected_count=2,protected_peak=99,last_protected_step=100,recent_builtins=[dict(name="string.byte",calls=3,last_step=100)])

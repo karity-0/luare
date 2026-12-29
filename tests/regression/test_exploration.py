@@ -22,6 +22,21 @@ class ExplorationTests(unittest.TestCase):
             _,data=isolated.explore(b'')
         return json.loads(data.splitlines()[-1])['exploration'],call.call_count
 
+    def test_profile_budget(self):
+        _,raw=record()
+        rows=list(map(json.loads,raw.splitlines()))
+        rows[0]["profile"]={"PlaceId":0}
+        rows[1:1]=[dict(event="read",seq=20,profile_field="PlaceId",code="do local _ = game.PlaceId end"),
+                   dict(event="condition",proto=0,pc=1,seq=21,inputs=[20],input_expression="game.PlaceId",
+                        values="game.PlaceId = 0",predicate="game.PlaceId == 123",result=False)]
+        fixture=0,b"".join(json.dumps(r).encode()+b"\n" for r in rows)
+        with patch.object(isolated,"capture",return_value=fixture) as call, \
+             patch.object(isolated.time,"monotonic",side_effect=[100,122.9]):
+            _,data=isolated.explore(b"")
+        self.assertEqual(call.call_count,1)
+        self.assertEqual(call.call_args.kwargs["deadline_cap"],123)
+        self.assertEqual(json.loads(data.splitlines()[-1])["exploration"]["stop"],"deadline")
+
     def test_independent_reasons(self):
         for key,other in [('destination',record(destinations=(3,))),('summary',record(jumps=2)),
                           ('order',record(paths=(2,1))),('outputs',record(output='B'))]:
