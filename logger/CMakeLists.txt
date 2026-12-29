@@ -31,7 +31,7 @@ string(REPLACE "${hook}" "int argumentTypes[8] = {};\n    for (int i = 0; i < na
 set_source_files_properties("${coro_src}" TARGET_DIRECTORY Luau.VM PROPERTIES HEADER_FILE_ONLY TRUE)
 string(APPEND patched "\nlua_CFunction loggerWrappedEntry() { return auxwrapy; }\n")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/logger_coro.cpp" "${patched}")
-add_executable(karity-logger main.cpp "${CMAKE_CURRENT_BINARY_DIR}/logger_coro.cpp")
+add_executable(karity-logger main.cpp environment_profile.cpp "${CMAKE_CURRENT_BINARY_DIR}/logger_coro.cpp")
 target_compile_features(karity-logger PRIVATE cxx_std_17)
 target_link_libraries(karity-logger PRIVATE Luau.Compiler Luau.VM Luau.VM.Internals)
 if(WIN32)

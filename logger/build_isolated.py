@@ -81,9 +81,9 @@ with tempfile.TemporaryDirectory(prefix='logger-build-') as td:
         return obj
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         objects=list(pool.map(compile_one,[f.relative_to(work) for lib in libs for f in sorted((work/lib/'src').glob('*.cpp'))]))
-    for f in [root/'main.cpp',root/'isolation.h',*root.glob('*.inc')]:
+    for f in [root/'main.cpp',root/'environment_profile.h',root/'environment_profile.cpp',root/'isolation.h',*root.glob('*.inc')]:
         shutil.copyfile(f,work/f.name)
-    subprocess.run(flags+['-O3','-DLOGGER_ISOLATED','-DICU_MAJOR='+match[1],'main.cpp',*objects,'-l:libzstd.so.1','-l:libgcrypt.so.20','-l:'+icu,'-pie','-Wl,-z,relro,-z,now','-o','isolated'],cwd=work,check=True)
+    subprocess.run(flags+['-O3','-DLOGGER_ISOLATED','-DICU_MAJOR='+match[1],'main.cpp','environment_profile.cpp',*objects,'-l:libzstd.so.1','-l:libgcrypt.so.20','-l:'+icu,'-pie','-Wl,-z,relro,-z,now','-o','isolated'],cwd=work,check=True)
     shutil.copyfile(work/'isolated',out/'logger-linux.new')
     os.chmod(out/'logger-linux.new',0o755)
     os.replace(out/'logger-linux.new',out/'logger-linux')
