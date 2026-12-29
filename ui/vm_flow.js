@@ -199,6 +199,9 @@ function liftVMFlow(tape,parsed=parseVMTape(tape)){
         }
       }
     }
+    // A linear event queue can also dispatch and write fields. Without a
+    // non-linear PC, require evidence of a subsequent read of stored state.
+    if(!viaHandlers&&!indirect&&!computed&&!transfers.length)continue;
     const saved=new Map(), boundaries=[];
     for(let i=0;i<steps.length;i++){
       const step=steps[i];
@@ -228,7 +231,10 @@ function exploredTrace(rows){
   if(!Array.isArray(added)||!added.length||added.length>7)return null;
   const reports=[rows];
   for(const item of added){
-    if(item?.trace_ir)reports.push([rows[0],{event:'return',trace_ir:item.trace_ir}]);
+    if(item?.trace_ir){
+      const header={...rows[0],run_id:rows[0].run_id?rows[0].run_id+'/trial/'+item.trial:undefined};
+      reports.push([header,{event:'return',trace_ir:item.trace_ir}]);
+    }
   }
   try{return reports.length>1?mergeTraceCoverage(reports):null;}
   catch{return null;}
@@ -1143,6 +1149,30 @@ function vmFragments(flow,rows){
 // Emit a residual program for a narrow, checkable subset of the VM graph.
 // It describes observed scalar state changes. Unsupported effects stay in
 // the event views rather than being silently dropped from this projection.
+// Link a scalar store to an entry argument by register identity. Equal
+// numbers alone never establish provenance. Refuse reused or captured slots.
+function vmInputStores(graph,rows){
+  const out=new Map(),trace=rows.at(-1)?.trace_ir;
+  const root=trace?.functions?.find(f=>f.id===trace.root);
+  if(!root||!root.vararg||root.ops.length>8192||!root.locals?.length)return out;
+  const at=root.ops.findIndex(x=>x[4]==='GETVARARGS');
+  const arg=root.ops[at];
+  if(arg?.[4]!=='GETVARARGS'||arg[6]!==2||!arg[2])return out;
+  const reg=arg[5],slot=root.locals.find(l=>l[0]===reg&&l[1]===arg[1]);
+  if(!slot||slot[2]!==root.ops.at(-1)[1])return out;
+  for(const x of root.ops.slice(at+1)){
+    if(!x[2]&&x[4]!=='capture')return out;
+    if(x[4]==='capture'){
+      if(!x[5]||x[5]===257+reg)return out;
+    }else if(x[5]<=reg&&!/^(SET|JUMP|RETURN|CLOSEUPVALS)/.test(x[4]))return out;
+  }
+  for(const s of graph.steps)for(const w of s.writes){
+    if(w.proto===root.id&&w.host?.[5]===reg&&/^SETTABLE/.test(w.host[4])&&!w.x&&Number.isFinite(w.value))
+      out.set(w.id,'inputValue');
+  }
+  return out;
+}
+
 function projectVM(flow,rows){
   if(!flow)return null;
   const {steps,nodes,partial,boundaries,alternates}=flow.graph;
@@ -1152,7 +1182,7 @@ function projectVM(flow,rows){
   if(!outputCount||rows.some(r=>['blocked','write','read','call','protected_error'].includes(r.event)))return null;
   if(steps.reduce((n,s)=>n+s.effects.filter(e=>e.kind==='output').length,0)!==outputCount)return null;
   const at=(n,text)=>emitted.push({row:rows[n.before]||rows[0],text});
-  const names=new Set();
+  const names=new Set(),inputs=vmInputStores(flow.graph,rows),latest=new Map();
   let depth=0;
   const line=(n,text)=>at(n,'    '.repeat(depth)+text);
   // A cycle needs the same state update, same outputs and an opposite
@@ -1203,7 +1233,10 @@ function projectVM(flow,rows){
         // Never emit a read from an instruction stream or unknown prior cell.
         for(const m of effect.rhs.matchAll(/t(\d+)\[(\d+)\]/g))if(!cells.has(m[1]+'/'+m[2]))return null;
         cells.add(n.table+'/'+n.key);tables.add(n.table);
-        line(n,effect.target+' = '+effect.rhs);
+        const input=inputs.get(n.id);
+        if(input)names.add(input);
+        latest.set(vmSlot(n),n.id);
+        line(n,effect.target+' = '+(input||effect.rhs));
       }
     }
     if(loop&&i===loop.tail){
@@ -1234,6 +1267,14 @@ function projectVM(flow,rows){
       depth--;line(s.fetch,'end');line(s.fetch,'sub_'+s.leave.entry+'()');
     }
   }
+  // Only propagate a single, directly returned cell through a matching
+  // final load. Other terminal values remain outside the projection.
+  const ret=nodes.at(-1),load=nodes[ret?.x];
+  if(ret?.op==='return'&&ret.host?.[4]==='RETURN'&&ret.host[6]===2&&
+     ret.proto===rows.at(-1).trace_ir?.root&&load?.op==='fetch'&&load.z&&
+     latest.get(vmSlot(load))===load.z&&nodes[load.z]?.value===ret.value&&
+     load.value===ret.value&&ret.frame===load.frame&&ret.id===load.id+1)
+    line(ret,'return '+vmSlot(load));
   if(depth||names.size>1||tables.size>64)return null;
   const header=['-- VM projection · inferred from observed state changes'];
   for(const name of names)header.push('local '+name+' = ...');

@@ -20,12 +20,11 @@ function callTail(row,verbose=false){
 
 // Native trace schema v1. Integer operands refer to earlier producers by
 // one-based operation number. All literal operands are already Luau text.
-function executionBlocks(rows, trace=false) {
-  const blocks=[], data=rows.at(-1)?.detail_trace, nums=Number.isSafeInteger;
-  const single=s=>String(s).replace(/[\r\n\u2028\u2029]/g,' ');
+function decodeExecution(rows) {
+  const data=rows.at(-1)?.detail_trace,nums=Number.isSafeInteger;
   const recognized=data?.version===1 && Array.isArray(data.ops) && data.ops.length<=5500 &&
     nums(data.steps)&&nums(data.covered)&&data.covered>=0&&data.steps>=data.covered;
-  const ops=[null], matching=new Map(), packed=new Map();
+  const ops=[null];
   let invalid=false;
   if(recognized)for(const raw of data.ops){
     if(!Array.isArray(raw)||raw.length!==15){invalid=true;break;}
@@ -45,6 +44,12 @@ function executionBlocks(rows, trace=false) {
   }
   if(invalid)ops.length=1;
   const sampled=recognized&&!invalid && (data.clipped||data.covered<data.steps);
+  return {ops,recognized,invalid,sampled,data};
+}
+function executionBlocks(rows, trace=false) {
+  const blocks=[],nums=Number.isSafeInteger,matching=new Map(),packed=new Map();
+  const single=s=>String(s).replace(/[\r\n\u2028\u2029]/g,' ');
+  const {ops,recognized,invalid,sampled,data}=decodeExecution(rows);
   const push=(row,text)=>blocks.push({row,text});
   const metadata=o=>'#'+o.tick+' · T'+o.thread+' · d'+o.depth+' · ƒ'+o.proto+' pc '+o.pc+' · L'+o.line;
   const val=v=>typeof v==='number'?'v'+v:!trace&&/^<[a-z]+(?::\d+)?>$/.test(v)?'unknown_'+v.slice(1,-1).replace(':','_'):v;

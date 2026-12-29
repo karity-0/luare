@@ -426,7 +426,9 @@ def normalize_source(src: str) -> list[Statement]:
         pending.append(stripped)
         balance+=delta
         in_long=open_long
-        if balance>0 or in_long or re.search(r"(?:[,+\-*/%^.]|\band\b|\bor\b|=)$", stripped):
+        # A vararg token terminates an expression. Concatenation and
+        # member access still require the following line.
+        if balance>0 or in_long or re.search(r"(?:[,+\-*/%^]|\band\b|\bor\b|=|(?<!\.)\.{1,2})$", stripped):
             continue
         for semi in split_semicolons("".join(pending)):
             for part in split_inline_controls(semi):
@@ -1470,6 +1472,7 @@ def render_html(
     source_text: str | None = None,
     app_mode: bool = False,
     static_preview: bool = False,
+    source_bytes: bytes | None = None,
 ) -> str:
     """Render source, runtime-order, and interactive CFG views."""
     compact_render = len(stmts) > 10000 or (source_text is not None and len(source_text) > 1_000_000)
@@ -1580,6 +1583,10 @@ def render_html(
             source_lines[st.src_line - 1] += separator + st.text
         source_text = "\n".join(source_lines)
     source_text_json = script_json(source_text)
+    from analysis_context import snapshot
+    context = snapshot(source_bytes if source_bytes is not None else source_text.encode(),stmts,raw_cfg,meta)
+    for item in context['statements']:
+        item.pop('text')
     source_name_json = script_json(title)
     source_digest_json = script_json(hashlib.sha256(source_text.encode("utf-8")).hexdigest())
     live_debug_json = "true" if live_debug else "false"
@@ -1872,6 +1879,8 @@ hydrateGraph(graphData);
 const originalSource = __SOURCE_TEXT_JSON__;
 const sourceName = __SOURCE_NAME_JSON__;
 const sourceDigest = __SOURCE_DIGEST_JSON__;
+const analysisSource = __ANALYSIS_CONTEXT__;
+for(const s of analysisSource.statements)s.text=originalStatementText[s.id];
 const liveDebug = __LIVE_DEBUG__;
 const appMode = __APP_MODE__;
 const embeddedProject = __PROJECT_JSON__;
@@ -1963,6 +1972,7 @@ function renderLogger(state) {
   loggerRuntime.disabled=mode.disabled=!!state.running || state.status==='approval' || state.status==='input';
   const output=document.getElementById('logger-reconstructed');
   output.value=state.reconstructed || '';
+  if(typeof Overview!=='undefined')Overview.legacy(state,output);
   output.placeholder=state.current?.message || loggerHint(mode.value,state.status);
   document.getElementById('logger-sandbox').textContent=state.runtime || '';
   const side=document.getElementById('logger-side'); side.textContent='';
@@ -2526,7 +2536,8 @@ function renderGraphNodes() {
   graph.visibleNodes.forEach(node => {
     const element=document.createElement('div');
     element.className='graph-node'+(controls.has(node.kind)?' control':'')+(node.kind==='terminal'?' terminal':''); element.dataset.id=node.id;
-    const seen=node.statements.some(sid=>observedLines.has(statementLines.get(sid)));
+    const coverage=typeof Overview==='undefined'?null:Overview.block(node);
+    const seen=coverage?coverage.visited:node.statements.some(sid=>observedLines.has(statementLines.get(sid)));
     element.classList.toggle('observed',seen);
     if (seen) {
       const lines=[...new Set(node.statements.map(sid=>statementLines.get(sid)))].filter(n=>observedSteps.has(n));
@@ -2534,6 +2545,7 @@ function renderGraphNodes() {
     }
     const head=document.createElement('div'); head.className='node-head';
     const anchor=document.createElement('span'); anchor.textContent='@'+node.id;
+    if(coverage){anchor.textContent=coverage.label;anchor.title='@'+node.id;}
     const line=document.createElement('span'); line.className='node-line'; line.textContent='src:'+node.line+(node.end_line!==node.line?'–'+node.end_line:''); head.append(anchor,line);
     const code=document.createElement('div'); code.className='node-code'; code.textContent=node.text; element.append(head,code);
     element.addEventListener('pointerdown',startNodeDrag); nodesLayer.appendChild(element);
@@ -2556,6 +2568,7 @@ function drawEdges() {
       label.setAttribute('x',side+4);label.setAttribute('y',(sy+midY)/2);
     }
     label.setAttribute('class','edge-label'); label.textContent=edge.label; edgeSvg.appendChild(label);
+    if(typeof Overview!=='undefined')label.textContent+=Overview.edge(edge);
   });
 }
 function applyTransform() { world.style.transform=`translate(${graph.panX}px,${graph.panY}px) scale(${graph.scale})`; }
@@ -2615,6 +2628,7 @@ if (__STATIC_PREVIEW__) {
         "__SOURCE_NAME_JSON__": source_name_json,
         "__SOURCE_DIGEST_JSON__": source_digest_json,
         "__LIVE_DEBUG__": live_debug_json,
+        "__ANALYSIS_CONTEXT__": script_json(context),
         "__APP_MODE__": app_mode_json,
         "__SHARED_FLOW__": "true" if shared_flow else "false",
         "__STATIC_PREVIEW__": "true" if static_preview else "false",
@@ -2715,7 +2729,9 @@ class SymbolicRuntime:
     MAX_EXPRESSION = 768
 
     def __init__(self):
-        self.frames: dict[str, dict[int, str]] = {}
+        self.frames: dict[tuple, dict[int, dict]] = {}
+        self.nodes: list[dict] = []
+        self.partial = False
 
     @staticmethod
     def literal(value) -> str:
@@ -2740,58 +2756,154 @@ class SymbolicRuntime:
     def enrich(self, event: dict) -> dict:
         if event.get("event") != "vm_instruction":
             return event
-        frame_id = str(event.get("frame", "default"))
+        frame_id = (event.get("thread"), str(event.get("frame", "default")))
         if event.get("pc") == 0:
-            self.frames[frame_id] = {}
+            self.frames.pop(frame_id, None)
+        if len(self.frames) >= 256 and frame_id not in self.frames:
+            self.frames.pop(next(iter(self.frames)))
+            self.partial = True
         shadow = self.frames.setdefault(frame_id, {})
         operands = event.get("operands") or {}
         registers = event.get("registers") or {}
         a, b, c = (int(operands.get(name, 0)) for name in ("A", "B", "C"))
-
-        def register(index: int) -> str:
-            return shadow.get(index, f"R{index}")
-
-        def operand(index: int, constant: bool, runtime_key: str) -> str:
-            return self.literal(registers.get(runtime_key)) if constant else register(index)
-
-        left = operand(b, bool(operands.get("B_constant")), "B_value")
-        right = operand(c, bool(operands.get("C_constant")), "C_value")
+        if not (0 <= a <= 255 and 0 <= b <= 511 and 0 <= c <= 511):
+            shadow.clear()
+            event["symbolic_kind"] = "unknown"
+            return event
         opcode = event.get("opcode")
-        expression = None
         statement = event.get("pseudo_source") or opcode or "instruction"
-        if opcode == "LOADK":
-            expression = self.literal(event.get("constant"))
-        elif opcode == "MOVE":
-            expression = register(b)
-        elif opcode == "GETUPVAL":
-            expression = f"U{b}"
-        elif opcode == "GETTABUP":
-            expression = f"U{b}[{right}]"
-        elif opcode == "GETTABLE":
-            expression = f"{register(b)}[{right}]"
-        elif opcode in {"ADD", "SUB", "MUL", "DIV", "IDIV", "MOD", "POW", "BAND", "BOR", "BXOR", "SHL", "SHR"}:
-            symbols = {"ADD": "+", "SUB": "-", "MUL": "*", "DIV": "/", "IDIV": "//", "MOD": "%", "POW": "^", "BAND": "&", "BOR": "|", "BXOR": "~", "SHL": "<<", "SHR": ">>"}
-            expression = f"({left} {symbols[opcode]} {right})"
-        elif opcode == "CONCAT":
-            expression = " .. ".join(register(index) for index in range(b, c + 1))
-        elif opcode in {"UNM", "BNOT", "NOT", "LEN"}:
-            symbols = {"UNM": "-", "BNOT": "~", "NOT": "not ", "LEN": "#"}
-            expression = f"{symbols[opcode]}{register(b)}"
-        elif opcode in {"CALL", "TAILCALL"}:
-            count = b - 1 if b else 0
-            arguments = ", ".join(register(a + index) for index in range(1, count + 1)) if b else "..."
-            expression = f"{register(a)}({arguments})"
-        elif opcode == "SETTABLE":
-            statement = f"{register(a)}[{left}] := {right}"
-        elif opcode == "RETURN":
-            count = b - 1 if b else 0
-            statement = "return " + (", ".join(register(a + index) for index in range(count)) if b else "...")
+        observations = []
+        created = []
 
-        if expression is not None:
-            expression = self.bounded(expression)
-            shadow[a] = expression
-            statement = f"R{a} := {expression}" if opcode != "TAILCALL" else f"return {expression}"
-        event["symbolic_source"] = statement
+        def node(kind, text, deps=(), **fields):
+            item = dict(id=None, kind=kind, text=self.bounded(text), op=opcode,
+                        deps=[v["id"] for v in deps], pc=event.get("pc"), **fields)
+            if any(v["kind"] in {"unknown", "partial", "conflicting"} for v in deps):
+                item["kind"] = "partial"
+            if len(self.nodes) < 8192:
+                item["id"] = len(self.nodes)
+                self.nodes.append(item)
+                created.append(item)
+            else:
+                item["kind"] = "partial"
+                self.partial = True
+            return item
+
+        def reg(i, key=None):
+            if i not in shadow:
+                shadow[i] = node("observed" if key in registers else "unknown", f"R{i}")
+            v = shadow[i]
+            if key in registers:
+                value = registers[key]
+                old = v.get("observed", v.get("constant", value))
+                if type(old) is not type(value) or old != value:
+                    v["kind"] = "conflicting"
+                v["observed"] = value
+                observations.append(dict(id=v["id"], value=value, kind=v["kind"]))
+            return v
+
+        def constant(record, key):
+            if key not in record:
+                return node("unknown", "?")
+            value = record[key]
+            return node("constant", self.literal(value), constant=value)
+
+        def arg(i, label):
+            key = label + "_value"
+            return constant(registers, key) if operands.get(label + "_constant") else reg(i, key)
+
+        def bind(index, value):
+            shadow[index] = value
+            value["register"] = index
+
+        binary = {"ADD": "+", "SUB": "-", "MUL": "*", "DIV": "/", "IDIV": "//",
+                  "MOD": "%", "POW": "^", "BAND": "&", "BOR": "|", "BXOR": "~",
+                  "SHL": "<<", "SHR": ">>", "EQ": "==", "LT": "<", "LE": "<="}
+        unary = {"UNM": "-", "BNOT": "~", "NOT": "not ", "LEN": "#"}
+        result = None
+        if opcode == "LOADK":
+            result = constant(event, "constant")
+        elif opcode == "LOADBOOL":
+            result = constant({"v": bool(b)}, "v")
+        elif opcode == "LOADNIL":
+            for i in range(a, min(256, a+b+1)):
+                bind(i, constant({"v": None}, "v"))
+            result = shadow[a]
+        elif opcode == "MOVE":
+            source = reg(b, "B_value")
+            result = node("expression", source["text"], [source])
+        elif opcode == "VARARG":
+            if not b:
+                for i in [r for r in shadow if r >= a]:
+                    del shadow[i]
+            for i in range(max(1, b-1) if b != 1 else 0):
+                bind(a+i, node("input", f"select({i+1}, ...)", index=i))
+            if b != 1:
+                result = shadow[a]
+        elif opcode == "NEWTABLE":
+            result = node("expression", "{}")
+        elif opcode == "GETUPVAL":
+            result = node("expression", f"U{b}")
+        elif opcode in {"GETTABUP", "GETTABLE"}:
+            base = reg(b, "B_value") if opcode == "GETTABLE" else node("expression", f"U{b}")
+            key = arg(c, "C")
+            result = node("expression", f"{base['text']}[{key['text']}]", [base, key])
+        elif opcode in binary:
+            x, y = arg(b, "B"), arg(c, "C")
+            value = node("expression", f"({x['text']} {binary[opcode]} {y['text']})", [x, y])
+            if opcode in {"EQ", "LT", "LE"}:
+                statement = "test " + value["text"]
+            else:
+                result = value
+        elif opcode == "CONCAT":
+            items = [reg(i) for i in range(b, c+1)]
+            result = node("expression", " .. ".join(v["text"] for v in items), items)
+        elif opcode in unary:
+            x = reg(b, "B_value")
+            result = node("expression", f"{unary[opcode]}({x['text']})", [x])
+        elif opcode in {"CALL", "TAILCALL"}:
+            fn = reg(a, "A_value")
+            args = [reg(i) for i in range(a+1, a+b)]
+            text = ", ".join(x["text"] for x in args) if b else "..."
+            call = node("modeled" if event.get("modeled") else "expression",
+                        f"{fn['text']}({text})", [fn, *args], arity=c-1 if c else None)
+            for i in [r for r in shadow if r >= a]:
+                del shadow[i]
+            if opcode == "TAILCALL":
+                statement = "return " + call["text"]
+            elif c == 1:
+                statement = call["text"]
+            else:
+                result = call
+                for i in range(1, c-1):
+                    bind(a+i, node("expression", f"result({call['id']}, {i+1})", [call]))
+        elif opcode in {"SETTABLE", "SETTABUP"}:
+            base = reg(a, "A_value") if opcode == "SETTABLE" else node("expression", f"U{a}")
+            key, value = arg(b, "B"), arg(c, "C")
+            statement = f"{base['text']}[{key['text']}] := {value['text']}"
+            node("effect", statement, [base, key, value])
+        elif opcode == "RETURN":
+            items = [reg(i, "A_value" if i == a else None) for i in range(a, a+b-1)]
+            statement = "return " + (", ".join(v["text"] for v in items) if b else "...")
+            node("effect" if b else "partial", statement, items)
+        elif opcode not in {"JMP", "TEST", "SETUPVAL", "SETLIST", "EXTRAARG"}:
+            # A writer with an uncertain output range kills old definitions.
+            if opcode in {"TFORCALL", "TFORLOOP", "FORLOOP", "FORPREP", "SELF"}:
+                for i in [r for r in shadow if r >= a]:
+                    del shadow[i]
+            result = node("unknown", f"R{a}")
+        if result is not None:
+            bind(a, result)
+            statement = f"R{a} := {result['text']}"
+            event["symbolic_id"] = result["id"]
+            event["symbolic_kind"] = result["kind"]
+        if created:
+            event["definitions"] = [{k: v for k, v in item.items() if k != "text"} for item in created]
+        if observations:
+            event["observations"] = observations
+        if self.partial:
+            event["symbolic_partial"] = True
+        event["symbolic_source"] = self.bounded(statement)
         return event
 
 

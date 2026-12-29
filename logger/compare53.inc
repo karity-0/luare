@@ -36,12 +36,20 @@ static struct {
 } protos53[2048];
 static struct {
     unsigned proto;
-    int pc;
-    unsigned count;
+    int pc,line,target;
+    unsigned count,attempts,jumps,passes;
 } sites53[4096];
-static unsigned sample53(Proto* p,int pc){
+unsigned logger_total53=0,logger_unindexed53=0;
+int logger_site53(unsigned k,int *out){
+    if(k>=4096 || !sites53[k].proto)return 0;
+    out[0]=sites53[k].proto;out[1]=sites53[k].pc;out[2]=sites53[k].line;
+    out[3]=sites53[k].target;out[4]=sites53[k].jumps;out[5]=sites53[k].passes;
+    out[6]=sites53[k].attempts-sites53[k].jumps-sites53[k].passes;
+    return 1;
+}
+static unsigned sample53(Proto* p,int pc,int line,int target,unsigned *slot){
     unsigned k=(unsigned)((uintptr_t)p>>4)&2047u,probe,id;
-    if(compare53_count>=1024)return 0;
+    ++logger_total53;
     for(probe=0;probe<32;probe++,k=(k+1)&2047u){
         if(!protos53[k].key){
             protos53[k].key=(uintptr_t)p;
@@ -55,7 +63,11 @@ static unsigned sample53(Proto* p,int pc){
     for(probe=0;probe<32;probe++,k=(k+1)&4095u){
         if(!sites53[k].proto){sites53[k].proto=id;sites53[k].pc=pc;}
         if(sites53[k].proto==id && sites53[k].pc==pc){
-            if(sites53[k].count>=8)return 0;
+            *slot=k;
+            sites53[k].line=line;
+            sites53[k].target=target;
+            ++sites53[k].attempts;
+            if(compare53_count>=1024 || sites53[k].count>=8)return 0;
             ++sites53[k].count;
             ++compare53_count;
             return id;
@@ -70,8 +82,10 @@ static int observe53(lua_State* L,CallInfo *ci,Proto* p,Instruction i,const TVal
     int line=p->lineinfo && pc>=0 && pc<p->sizelineinfo?p->lineinfo[pc]:-1;
     int target=pc+2+GETARG_sBx(*ci->u.l.savedpc);
     char lhs[72],rhs[72],expr[168];
-    unsigned sample=sample53(p,pc);
+    unsigned slot=4096;
+    unsigned sample=sample53(p,pc,line,target,&slot);
     int result;
+    if(slot==4096)++logger_unindexed53;
     if(!sample && !truncated53){truncated53=1;logger_comparison_limit(L);}
     if(sample){
         describe53(lhs,sizeof(lhs),a);
@@ -80,6 +94,11 @@ static int observe53(lua_State* L,CallInfo *ci,Proto* p,Instruction i,const TVal
     /* A metamethod can move the stack. Only pre-copied data is used below. */
     result=test?!l_isfalse(a):op==OP_EQ?luaV_equalobj(L,a,b):
            op==OP_LT?luaV_lessthan(L,a,b):luaV_lessequal(L,a,b);
+    /* Errors during __lt etc. leave an attempted comparison with unknown outcome. */
+    if(slot<4096){
+        if(result==sense)++sites53[slot].jumps;
+        else ++sites53[slot].passes;
+    }
     if(sample){
         if(test)snprintf(expr,sizeof(expr),"truthy(%s)",lhs);
         else snprintf(expr,sizeof(expr),"%s %s %s",lhs,op==OP_EQ?"==":op==OP_LT?"<":"<=",rhs);

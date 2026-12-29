@@ -1296,7 +1296,7 @@
     badge.hidden=!observedLines.size;
     badge.textContent=(external?'Imported · ':'')+observedLines.size.toLocaleString()+' observed lines';
   }
-  function load(rows,external,message,merged=null) {
+  function load(rows,external,message,merged=null,reports=[rows]) {
     // Older logger versions only emitted a reason for the terminal limit row.
     if(Array.isArray(rows) && rows.at(-1)?.event==='limit' && !rows.at(-1).code) {
       const end=rows.at(-1);
@@ -1306,7 +1306,8 @@
     if(!Array.isArray(rows)||!rows.length||rows.length>20000||rows.some(r=>!r||typeof r.event!=='string'||typeof r.code!=='string'||!Number.isInteger(r.line))) throw Error('Expected 1–20,000 karity-logger events.');
     scope.remove();
     imported=external;
-    linked=!reportOnly && (!external || (rows[0].event==='start' && rows[0].source_sha256===sourceDigest));
+    const current=Overview.set(reports);
+    linked=!reportOnly && !!current?.linked;
     stacks=indexStacks(rows);
     indexActivitySites(rows);
     indexDirectRuns(rows);
@@ -1345,10 +1346,13 @@
     const exploration=rows.at(-1)?.exploration;
     if(plan)message+=' · Static paths available';
     if(Array.isArray(exploration?.attempts)&&Array.isArray(exploration.added)){
-      message+=' · '+(1+exploration.attempts.length)+' runs · '+exploration.added.length+' gained coverage · activity from run 1';
+      message+=' · '+(1+exploration.attempts.length)+' runs · '+exploration.added.length+' retained · activity from run 1';
       if(!merged)merged=exploredTrace(rows);
     }
-    lifted=merged||decompileTrace(rows);
+    // Decompiled and merged runs share the same observed-only contract.
+    // The Combined view can additionally include marked static paths.
+    const observed=current?.render&&current.stages.coverage?decompileTrace(rows):current?.render;
+    lifted=merged||observed||(!current?decompileTrace(rows):null);
     const decompiled=type.querySelector('[value="decompiled"]');
     decompiled.disabled=!lifted;
     decompiled.textContent='Decompiled'+(merged?' · '+merged.runs+' runs':'')+(lifted?.holes?' · '+lifted.holes+' unobserved':'');
@@ -1542,10 +1546,22 @@
       for(const file of files){
         const lines=(await file.text()).trim().split(/\r?\n/);
         if(lines.length>20000) throw Error('Too many events.');
-        reports.push(lines.map(line=>JSON.parse(line)));
+        const rows=[];
+        for(const [i,line] of lines.entries()){
+          try{rows.push(JSON.parse(line));}
+          catch(e){
+            if(i!==lines.length-1||!rows.length||!line.trimStart().startsWith('{'))throw e;
+            rows.push({event:'limit',reason:'truncated or invalid final record',line:-1,code:'-- truncated JSONL'});
+          }
+        }
+        reports.push(rows);
       }
-      const merged=reports.length>1?mergeTraceCoverage(reports):null;
-      load(reports[0],true,merged?'Merged '+reports.length+' runs · Activity and export use run 1':'Imported',merged);
+      let merged=null, message='Imported';
+      if(reports.length>1){
+        try{merged=mergeTraceCoverage(reports);message='Merged '+reports.length+' runs'+(merged.runs<reports.length?' · '+merged.runs+' unique':'')+' · Activity and export use run 1';}
+        catch{message='Separate reports · coverage not merged · Activity uses run 1';}
+      }
+      load(reports[0],true,message,merged,reports);
     } catch(err) {status.textContent=err.message.slice(0,140);}
   };
   el('copy-activity').onclick=async()=>{

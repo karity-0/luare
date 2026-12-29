@@ -1,6 +1,8 @@
-# luaRE 2.0.0
+# luaRE 2.2.0
 
 Read Lua and Luau source, follow branches, and inspect what ran.
+
+Open **Logger → Analysis** to compare source, captured activity and diagnostics.
 
 ![luaRE showing a Luau program and its control flow](docs/workbench.png)
 

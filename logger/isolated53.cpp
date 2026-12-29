@@ -9,6 +9,8 @@
 #include <clocale>
 #include <cstdlib>
 extern "C" {
+extern unsigned logger_total53,logger_unindexed53;
+int logger_site53(unsigned,int*);
 int observer_dump_width=sizeof(size_t);
 const void* logger_env53=nullptr;
 #include "lua.h"
@@ -27,6 +29,26 @@ static size_t utf8Width(const char* p,size_t available){
     if((s[0]==0xe0&&s[1]<0xa0)||(s[0]==0xed&&s[1]>=0xa0)||
        (s[0]==0xf0&&s[1]<0x90)||(s[0]==0xf4&&s[1]>=0x90))return 0;
     return n;
+}
+// Keep aggregates separate from sampled events. Never synthesize an order.
+static std::string comparisonReport(){
+    using std::to_string;
+    std::string out=",\"comparison_total\":"+to_string(logger_total53)+
+        ",\"comparison_unindexed\":"+to_string(logger_unindexed53)+",\"comparison_sites\":[";
+    bool comma=false;
+    for(unsigned i=0;logger_total53 && i<4096;i++){
+        int v[7];
+        if(!logger_site53(i,v))continue;
+        if(comma)out+=",";
+        comma=true;
+        out+="[";
+        for(int j=0;j<7;j++){
+            if(j)out+=",";
+            out+=to_string(v[j]);
+        }
+        out+="]";
+    }
+    return out+"]";
 }
 static unsigned seq=0;
 static_assert(LUA_EXTRASPACE>=sizeof(unsigned),"thread identifier");
@@ -263,7 +285,7 @@ static int silent(lua_State*){return 0;}
 // One non-resettable counter shared by every coroutine in this worker.
 static unsigned remaining=50000000;
 extern "C" void logger_step(lua_State* L){
-    if(!remaining--){event(L,"limit","-- instruction limit",20);std::_Exit(3);}
+    if(!remaining--){event(L,"limit","-- instruction limit",20,-1,comparisonReport());std::_Exit(3);}
 }
 
 int main(int argc,char** argv){
@@ -350,9 +372,17 @@ int main(int argc,char** argv){
         size_t n=0;
         auto msg=lua_tolstring(L,-1,&n);
         auto type=luaL_typename(L,-1);
-        event(L,"error",msg?msg:type,msg?n:strlen(type));
+        event(L,"error",msg?msg:type,msg?n:strlen(type),-1,comparisonReport());
     }else{
         int n=lua_gettop(L)-1;
+        auto extra=comparisonReport()+",\"return_count\":"+std::to_string(n)+",\"return_types\":[";
+        for(int i=0;i<n && i<64;i++){
+            if(i)extra+=",";
+            const char* type=lua_type(L,i+2)==LUA_TNUMBER?
+                (lua_isinteger(L,i+2)?"integer":"float"):luaL_typename(L,i+2);
+            extra+="\"";extra+=type;extra+="\"";
+        }
+        extra+="]";
         const char* end="-- finished";
         size_t size=strlen(end);
         if(n>0 && lua_checkstack(L,4)){
@@ -363,7 +393,7 @@ int main(int argc,char** argv){
                 if(size>4096){end="-- large return omitted";size=strlen(end);}
             }else{end="-- result unavailable";size=strlen(end);}
         }
-        event(L,"return",end,size);
+        event(L,"return",end,size,-1,extra);
     }
     return rc?1:0;
 }

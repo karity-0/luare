@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import uuid
 import time
 
 
@@ -188,6 +189,13 @@ def capture(args, directory, cancel=None, *, timeout=12, max_bytes=MAX_REPORT, s
     return {"exit":child.returncode,"events":rows}
 
 
+def identify(row, source, runtime, mode, started):
+    from workbench import VERSION
+    row.update(source_sha256=hashlib.sha256(source).hexdigest(),source_version=1,
+               runtime=runtime,engine_version=VERSION,capture_mode=mode,
+               run_id=uuid.uuid4().hex,elapsed_ms=round((time.monotonic()-started)*1000,2))
+
+
 def collect(source: bytes, action: str, *, summary: bool = False, cancel=None) -> dict:
     if action not in ("check", "trace"):
         raise ValueError("Unknown Luau action")
@@ -206,12 +214,15 @@ def collect(source: bytes, action: str, *, summary: bool = False, cancel=None) -
             args.append("--job-limits")
         if action == "trace":
             args.append("--summary" if summary else "--flow")
+            if summary:
+                args.append("--static-plan")
+        started=time.monotonic()
         result=capture(args,directory,cancel)
     rows=result["events"]
     # Only bind traces collected from this exact in-memory snapshot. Never
     # attach the current document's identity when re-exporting imported data.
     if action == "trace" and rows[0].get("event") == "start":
-        rows[0]["source_sha256"] = hashlib.sha256(source).hexdigest()
+        identify(rows[0],source,'luau','summary' if summary else 'flow',started)
     return result
 
 
@@ -238,10 +249,12 @@ def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False,
     with tempfile.TemporaryDirectory(prefix="luare-isolated-") as directory, tempfile.TemporaryFile() as pipe:
         pipe.write(source)
         pipe.seek(0)
+        started=time.monotonic()
         result=capture(args,directory,cancel,timeout=62 if runtime=="isolated-luau" and not explore else 35,stdin=pipe)
     rows=result['events']
     if rows[0]['event']=='start':
         if rows[0].get('isolation')!='linux-seccomp-v1':
             raise ValueError("Unexpected isolation worker")
-        rows[0]['source_sha256']=hashlib.sha256(source).hexdigest()
+        identify(rows[0],source,'lua53' if runtime=='isolated-53' else 'luau',
+                 'explore' if explore else 'clean' if clean else 'summary',started)
     return result

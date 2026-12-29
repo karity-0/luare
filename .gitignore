@@ -23,6 +23,9 @@ node_modules/
 *.log
 /samples/
 /reports/
+comparison.md
+**/comparison/results.md
+scores.json
 /dist/
 vendor/lua-5.3.6/src/lua
 vendor/lua-5.3.6/src/luac

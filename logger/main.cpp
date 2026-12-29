@@ -1461,7 +1461,13 @@ struct Session {
     FlowPlan* currentFlow=nullptr;
     ThreadTrace mainTrace;
     std::unordered_map<uintptr_t,ThreadTrace> traces;
-    size_t activeCount=0, pendingCount=0;
+    size_t activeCount=0, pendingCount=0, summarySkipped=0, jsonBytes=0;
+    bool summaryFull() const {
+        return branches.size()+lines.size()+pendingCount+callCounts.size()>=16000;
+    }
+    string summaryLoss() const {
+        return summarySkipped?",\"summary_partial\":true,\"summary_skipped\":"+std::to_string(summarySkipped):"";
+    }
     CounterSlot<int> lineCache[256];
     CounterSlot<EdgeCounts> edgeCache[256];
     std::map<std::tuple<int,int,int,int,int>,int> callCounts;
@@ -1690,9 +1696,10 @@ string observedStack(lua_State* L,string_view kind,int* eventLine=nullptr);
         extra+=",\"before_instruction\":true,\"proto\":"+to_string(frame->p->bytecodeid)+",\"pc\":"+to_string(pc);
     }
     if(line>0) code+=" at L"+to_string(line);
-    if(partial) extra+=",\"summary_partial\":true";
+    if(s.summarySkipped)extra+=s.summaryLoss();
+    else if(partial) extra+=",\"summary_partial\":true";
     if(s.json) {
-        extra+=missingMeta(s)+s.vm.report();
+        extra+=missingMeta(s)+s.vm.report()+s.ir.report();
         extra+=s.comparisonTail()+s.details.report(s.steps);
         if(L)extra+=",\"vm_depth\":"+to_string(lua_stackdepth(L));
         extra+=",\"protected_count\":"+to_string(s.protectedCount)+
@@ -1726,6 +1733,7 @@ string observedStack(lua_State* L,string_view kind,int* eventLine=nullptr);
             trail+="{\"thread\":"+to_string(loc.thread)+",\"proto\":"+to_string(loc.proto)+
                    ",\"pc\":"+to_string(loc.pc)+",\"line\":"+to_string(loc.line)+"}";
         }
+        extra+=s.ir.archive(s.jsonBytes+extra.size()+trail.size()+code.size());
         std::cout << "{\"seq\":" << std::min(s.events+1,20000)
             << ",\"event\":\"limit\",\"thread\":" << thread << ",\"line\":" << line
             << ",\"reason\":" << quote(message,true) << ",\"observed_steps\":" << s.steps
@@ -1852,6 +1860,8 @@ void emit(lua_State* L, const char* kind, const string& code, int line = -1, con
 #endif
     }
     if(s.vm.enabled)s.vm.event(L,kind,s.events,s.steps);
+    if(s.ir.reason&&(!strcmp(kind,"output")||!strcmp(kind,"write")||!strcmp(kind,"call")))
+        s.ir.keepEffect();
 #ifdef LOGGER_ISOLATED
     if(s.effectsOnly && !s.compact && (!strcmp(kind,"call") || !strcmp(kind,"read") ||
        !strcmp(kind,"calculation") || !strcmp(kind,"write")))
@@ -1906,13 +1916,16 @@ void emit(lua_State* L, const char* kind, const string& code, int line = -1, con
         if(s.usedApproximation && !strcmp(kind,"error"))row+=",\"used_approximation\":true";
         row+=extra;
         if(!strcmp(kind,"return") || !strcmp(kind,"error") || !strcmp(kind,"suspended"))
-            row+=s.comparisonTail()+s.details.report(s.steps);
+            row+=s.summaryLoss()+s.comparisonTail()+s.details.report(s.steps);
         if(s.skippedWaits && (!strcmp(kind,"return") || !strcmp(kind,"suspended") || !strcmp(kind,"error")))
             row+=R"(,"omitted_waits":)"+std::to_string(s.skippedWaits);
         row+=stack;
         row+=",\"code\":";
         appendQuoted(row,code,true);
+        if(s.ir.reason&&(!strcmp(kind,"return")||!strcmp(kind,"error")||!strcmp(kind,"suspended")))
+            row+=s.ir.archive(s.jsonBytes+row.size());
         row+="}\n";
+        s.jsonBytes+=row.size();
         std::cout.write(row.data(),row.size());
     } else std::cout << code << '\n';
     // Preserve completed activity on host cancellation without flushing every VM step.
@@ -4245,14 +4258,25 @@ void observe(lua_State* L, Session& s, ThreadTrace& trace, int depth, int line, 
     }
     if (line > 0) {
         auto& slot=s.lineCache[(unsigned(proto)*71u+unsigned(line))&255u];
-        if(slot.proto!=proto || slot.key!=line || !slot.value)
-            slot={proto,line,&s.lines[{proto,line}]};
-        ++*slot.value;
+        if(slot.proto!=proto || slot.key!=line) {
+            // Keep stable pointers for existing counts. Exhaustion affects
+            // attribution only, not the guest or the instruction recorder.
+            if(s.summaryFull()){
+                auto it=s.lines.find({proto,line});
+                slot={proto,line,it==s.lines.end()?nullptr:&it->second};
+            }else slot={proto,line,&s.lines[{proto,line}]};
+        }
+        if(slot.value)++*slot.value;
+        else ++s.summarySkipped;
     }
     auto op = LuauOpcode(LUAU_INSN_OP(word));
     if (Luau::isJumpD(op) || op == LOP_JUMPX) {
         auto& slot=s.edgeCache[(unsigned(proto)*71u+unsigned(pc))&255u];
         if(slot.proto!=proto || slot.key!=pc || !slot.value) {
+            if(s.summaryFull()&&s.branches.find({proto,pc})==s.branches.end()){
+                ++s.summarySkipped;
+                return;
+            }
             int target = int(Luau::getJumpTarget(word, uint32_t(pc)));
             int fall = Luau::isFallthrough(op) ? pc + Luau::getOpLength(op) : -1;
             auto it = s.branches.try_emplace(std::make_pair(proto,pc), EdgeCounts{line,target,fall}).first;
@@ -4262,7 +4286,7 @@ void observe(lua_State* L, Session& s, ThreadTrace& trace, int depth, int line, 
         last={proto,depth,slot.value};
         ++s.pendingCount;
     }
-    if (s.branches.size()+s.lines.size()+s.pendingCount+s.callCounts.size()>16000) stop(s,"summary budget",L);
+    if (s.pendingCount>16000) stop(s,"summary budget",L);
 }
 
 void report(lua_State* L) {
@@ -4271,7 +4295,18 @@ void report(lua_State* L) {
     if(s.mainTrace.branch.site) ++s.mainTrace.branch.site->unknown;
     for (const auto& entry : s.traces)
         if(entry.second.branch.site) ++entry.second.branch.site->unknown;
+    // Reserve the terminal event and IR even when activity filled the log.
+    size_t remaining=s.branches.size()+s.callCounts.size()+s.lines.size();
+    auto room=[&](){
+        if(s.events>=19998||s.bytes+512>=4*MiB){
+            s.summarySkipped+=remaining;
+            return false;
+        }
+        --remaining;
+        return true;
+    };
     for (auto& [key, e] : s.branches) {
+        if(!room())return;
         string head = "proto " + to_string(key.first) + " pc " + to_string(key.second);
         emit(L, "branch_summary", "-- " + head + " -> " + to_string(e.target) +
              "  jumps " + to_string(e.jumps) + "  fallthrough " + to_string(e.passes) +
@@ -4285,16 +4320,19 @@ void report(lua_State* L) {
              (e.fall < 0 ? "" : ",\"fallthrough\":" + to_string(e.fall)));
     }
     for (const auto& [site,count] : s.callCounts) {
+        if(!room())return;
         auto [caller,pc,line,callee,definition]=site;
         emit(L,"call_summary","-- proto "+to_string(caller)+" pc "+to_string(pc)+
              " -> proto "+to_string(callee)+" defined L"+to_string(definition)+" x"+to_string(count),line,
              ",\"caller\":"+to_string(caller)+",\"pc\":"+to_string(pc)+",\"callee\":"+to_string(callee)+
              ",\"definition\":"+to_string(definition)+",\"count\":"+to_string(count));
     }
-    for (auto& [key, count] : s.lines)
+    for (auto& [key, count] : s.lines){
+        if(!room())return;
         emit(L, "line_summary", "-- proto " + to_string(key.first) + "  line " +
              to_string(key.second) + "  steps " + to_string(count), key.second,
              ",\"proto\":" + to_string(key.first) + ",\"steps\":" + to_string(count));
+    }
 }
 
 void unscheduleManualResume(lua_State* L);
@@ -4516,7 +4554,11 @@ void step(lua_State* L, lua_Debug* ar) {
                 calls.push_back({depth,p->bytecodeid,s.steps});
                 ++s.activeCount;
             }
-            if(s.summary) ++s.callCounts[{caller.proto,caller.pc,caller.line,p->bytecodeid,p->linedefined}];
+            if(s.summary){
+                auto key=std::make_tuple(caller.proto,caller.pc,caller.line,p->bytecodeid,p->linedefined);
+                if(s.summaryFull()&&s.callCounts.find(key)==s.callCounts.end())++s.summarySkipped;
+                else ++s.callCounts[key];
+            }
             else if(s.flow) entered=caller;
         }
         trace.caller.depth=0;
@@ -4903,6 +4945,7 @@ int mainImpl(int argc, char** argv) {
         // Explicit capability check for launchers requiring this build.
         if (arg == "--job-limits") continue;
 #endif
+        if(arg=="--static-plan"){plan=true;continue;}
 #ifdef LOGGER_ISOLATED
         if(arg=="--ui-choice" && i+1<argc){
             string_view value=argv[++i];
@@ -4912,7 +4955,6 @@ int mainImpl(int argc, char** argv) {
         }
         if(arg=="--pooled-retry"){s.pooledRetry=true;continue;}
         if(arg=="--local-source"){s.localSource=true;continue;}
-        if(arg=="--static-plan"){plan=true;continue;}
         if(arg=="--probe-arg"&&i+1<argc){
             probe=argv[++i];
             if(probe!="true"&&probe!="false"){
@@ -5065,10 +5107,11 @@ int mainImpl(int argc, char** argv) {
         if(s.json&&s.effectsOnly&&!s.compact)s.vm.enabled=true;
 #endif
         if(instructionIR)
-            s.ir.prepare(clvalue(L->top-1)->l.p);
-        if(plan&&s.ir.enabled){
+            s.ir.prepare(clvalue(L->top-1)->l.p,plan);
+        if(plan&&s.ir.enabled&&!s.ir.reason){
             TraceProgram snapshot=s.ir;
             staticIR=snapshot.staticPlan();
+            if(!snapshot.enabled)s.ir.windowed("static operand budget");
         }
 #ifdef LOGGER_ISOLATED
         if(s.terminal.keepBranches){s.terminal.branches.resize(8192);s.terminal.accesses.resize(16384);
@@ -5104,7 +5147,7 @@ int mainImpl(int argc, char** argv) {
         auto id=taskId(next.second.co);
         auto& sample=s.timerSamples.at(id);
         emit(L,"suspended","-- main returned, background timers still pending",-1,
-             s.vm.report()+R"(,"main_returned":true,"pending_jobs":)"+std::to_string(s.jobs.size())+
+             s.vm.report()+s.ir.report()+R"(,"main_returned":true,"pending_jobs":)"+std::to_string(s.jobs.size())+
              R"(,"background_resumes":)"+std::to_string(s.backgroundTicks)+
              R"(,"timer_thread":)"+std::to_string(id)+
              R"(,"consecutive_waits":)"+std::to_string(sample.count)+
@@ -5119,11 +5162,11 @@ int mainImpl(int argc, char** argv) {
         if(s.pendingTimers)
             emit(L,"suspended","-- main thread waiting (event budget)",-1,
                  R"(,"main_returned":false,"reason":"event budget","consecutive_waits":)"+
-                 std::to_string(s.pendingTimers)+R"(,"virtual_time":)"+numberText(s.now));
-        else emit(L,"suspended","-- main thread still waiting");
+                 std::to_string(s.pendingTimers)+R"(,"virtual_time":)"+numberText(s.now)+s.ir.report());
+        else emit(L,"suspended","-- main thread still waiting",-1,s.ir.report());
     } else {
         string msg = lua_gettop(L) ? show(L, -1) : "nil";
-        emit(L, "error", !loadFailed && status == LUA_YIELD ? "-- execution yielded" : "-- error: " + msg,-1,missingMeta(s)+operationTail(L,s)+s.vm.report());
+        emit(L, "error", !loadFailed && status == LUA_YIELD ? "-- execution yielded" : "-- error: " + msg,-1,missingMeta(s)+operationTail(L,s)+s.vm.report()+s.ir.report());
     }
     lua_close(root);
     return status ? 1 : 0;

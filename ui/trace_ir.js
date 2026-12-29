@@ -18,12 +18,36 @@ function liftTraceIR(data,staticPlan=false) {
       Array.isArray(f.up)&&integer(f.params)&&f.params>=0&&f.params<=255);
     funcs.set(f.id,f);
   }
+  // The renderer flattens lexical do/end blocks. Give overlapping local
+  // lifetimes distinct spellings, without renaming a captured binding blindly.
+  const reserved=new Set(), globals=new Set();
+  for(const f of funcs.values()){
+    for(const l of f.locals)reserved.add(l[3]);
+    for(const name of f.up)reserved.add(name);
+    for(const op of f.ops)if(typeof op[10]==='string'){
+      const name=op[10].slice(1,-1);
+      reserved.add(name);
+      if(op[4]==='GETGLOBAL'||op[4]==='SETGLOBAL')globals.add(name);
+    }
+  }
   const binary=new Map(Object.entries({ADD:'+',SUB:'-',DIV:'/',IDIV:'//',MUL:'*',POW:'^',MOD:'%',AND:'and',OR:'or'}));
-  function lift(id,level){
+  function lift(id,level,up=[]){
     requireIR(funcs.has(id)&&!used.has(id)&&level<32);
     used.add(id);
     const f=funcs.get(id), ops=[], byPC=new Map(), locals=new Map(), back=new Map();
-    for(const [reg,start,end,name] of f.locals){
+    const bindings=new Map(), localNames=new Map(), declarations=new Map();
+    for(const slot of [...f.locals].sort((a,b)=>a[1]-b[1]||a[0]-b[0])){
+      const [reg,start,end,original]=slot;
+      let name=original;
+      if(bindings.get(original)>start||globals.has(original)||up.includes(original)){
+        let i=2;
+        do{name=original+'_'+i++;}while(reserved.has(name));
+        reserved.add(name);
+      }
+      bindings.set(original,Math.max(bindings.get(original)||0,end));
+      localNames.set(slot,name);
+      if(!declarations.has(start))declarations.set(start,[]);
+      declarations.get(start).push(slot);
       requireIR([reg,start,end].every(integer)&&reg>=0&&reg<256);
       if(!locals.has(reg))locals.set(reg,[]);
       locals.get(reg).push({start,end,name});
@@ -38,7 +62,7 @@ function liftTraceIR(data,staticPlan=false) {
         [a,b,c].every(n=>n>=0&&n<=255));
       const dest=available?pc+1+d:a;
       byPC.set(pc,ops.length);
-      ops.push({pc,next,hits,available,before:staticPlan?-1:before,op,a,b,c,d,aux,k,dest,line:integer(raw[11])?raw[11]:-1});
+      ops.push({proto:id,pc,next,hits,available,planned:staticPlan==='combined'&&available&&!hits,before:staticPlan===true||!hits?-1:before,op,a,b,c,d,aux,k,dest,line:integer(raw[11])?raw[11]:-1});
       cursor=next;
     }
     byPC.set(cursor,ops.length);
@@ -50,19 +74,24 @@ function liftTraceIR(data,staticPlan=false) {
       if(!isBack(x))continue;
       const head=index(x.dest);
       requireIR(head<i);
-      if(guard(ops[i-1])&&ops[i-1].dest===x.next)back.set(head,i-1);
+      if(guard(ops[i-1])&&ops[i-1].dest===x.next){
+        // A break at the tail of a pre-tested loop is not a repeat test.
+        let j=head;
+        while(j<i-1&&!guard(ops[j])){requireIR(--work>0);j++;}
+        if(j===i-1||ops[j].dest!==x.next)back.set(head,i-1);
+      }
     }
     const params=Array.from({length:f.params},(_,r)=>identifier(local(r,f.vararg?1:0)?.name));
     if(f.vararg)params.push('...');
     const hole=site=>{holes++;return [{kind:'hole',site}];};
-    function block(start,end,depth,ignoreRepeat=false,exit=-1){
+    function block(start,end,depth,ignoreRepeat=false,exit=-1,result=-1){
       requireIR(depth<=48 && start>=0 && end<=ops.length && end>=start);
       if(start<end&&!ops[start].available && !(start===0&&f.vararg)){
         requireIR(!ops.slice(start,end).some(x=>x.available));
         return hole(ops[start]);
       }
       const body=[], regs=new Map();
-      let open=null, site;
+      let open=null, site, consumed=0;
       const stmt=(kind,fields={})=>body.push({kind,site,...fields});
       const val=(kind,fields={})=>{
         const node={id:values.length,kind,site,...fields};
@@ -80,7 +109,7 @@ function liftTraceIR(data,staticPlan=false) {
         const l=local(r,site.pc);
         if(l)return ref(l.name);
         const v=regs.get(r);
-        requireIR(v);
+        if(!v)throw Error('Undefined register');
         return v;
       };
       const list=(r,n)=>{
@@ -90,19 +119,35 @@ function liftTraceIR(data,staticPlan=false) {
         return [...list(r,tail.r-r),tail.v];
       };
       function put(r,v,at=site.next){
+        if(r===result&&at===ops[end]?.pc){regs.set(r,v);return;}
         const l=local(r,at);
         if(l){
           // Consecutive initializers enter scope together. Emit one parallel
           // declaration so references on the RHS still see the outer scope.
-          const group=l.start===at?f.locals.filter(t=>t[1]===at).sort((a,b)=>a[0]-b[0]):[];
+          const group=l.start===at?declarations.get(at):[];
           if(group.length>1){
             requireIR(group.at(-1)[0]===r);
             const args=group.map(([slot])=>slot===r?v:regs.get(slot));
             requireIR(args.every(Boolean));
-            stmt('locals',{targets:group.map(t=>ref(t[3])),args});
+            stmt('locals',{targets:group.map(t=>ref(localNames.get(t))),args});
             for(const [slot] of group)regs.delete(slot);
           }else{
-            stmt('assign',{declare:l.start===at,targets:[ref(l.name)],v});
+            // A parallel assignment computes left RHS temporaries first.
+            // The rightmost expression may write directly to a local, then
+            // MOVEs commit the saved values in reverse order.
+            const targets=[ref(l.name)],args=[v];
+            if(l.start<site.pc+1&&at===site.next&&local(r,site.pc)===l){
+              const minPC=body.at(-1)?.site.pc??-1;
+              for(let j=index(at);j<end&&ops[j].op==='MOVE';j++){
+                const m=ops[j],dest=local(m.a,m.pc),saved=regs.get(m.b);
+                if(!dest||local(m.a,m.next)!==dest||local(m.b,m.pc)||!saved||
+                   targets.some(t=>t.name===dest.name)||saved.site.pc<=minPC||saved.site.pc>=site.pc)break;
+                targets.push(ref(dest.name));args.push(saved);
+                regs.delete(m.b);consumed++;
+              }
+            }
+            if(targets.length>1)stmt('parallel',{targets:targets.reverse(),args:args.reverse()});
+            else stmt('assign',{declare:l.start===at,targets,v});
             regs.delete(r);
           }
         }else regs.set(r,v);
@@ -124,6 +169,7 @@ function liftTraceIR(data,staticPlan=false) {
         return x.op==='JUMPIFLT'||x.op==='JUMPIFLE'?val('unary',{op:'not ',arg:cmp}):cmp;
       }
       for(let i=start;i<end;i++){
+        if(consumed){consumed--;continue;}
         requireIR(--work>0);
         const x=site=ops[i], {op,a,b,c,d,aux,k,pc,next}=x;
         if(!x.available){
@@ -142,6 +188,30 @@ function liftTraceIR(data,staticPlan=false) {
         if(guard(x)){
           let test=condition(x), target=index(x.dest);
           const sibling=ops[i+1];
+          // Conditional value diamonds. Lift each arm without executing it.
+          // Both arms must define the same temporary without extra statements.
+          const edge=ops[target-1];
+          if(target>i+2&&target<end&&edge.op==='JUMPIF'&&edge.dest>x.dest&&
+              !local(edge.a,pc)&&index(edge.dest)<=end&&ops[target-2].a===edge.a&&
+              ops[index(edge.dest)-1].a===edge.a){
+            const join=index(edge.dest);
+            const yes=block(i+1,target-1,depth+1,false,-1,edge.a);
+            const no=block(target,join,depth+1,false,-1,edge.a);
+            const choice=bin('or',bin('and',test,yes),no);
+            choice.staticArm=!!(yes.site.planned||no.site.planned);
+            put(edge.a,choice,edge.dest);
+            i=join-1;structures++;continue;
+          }
+          // A single skipped constant store to the same temporary is the
+          // value-producing and/or idiom, not a statement-level branch.
+          if(target===i+2&&['JUMPIF','JUMPIFNOT'].includes(op)&&sibling.a===a&&
+             regs.has(a)&&!local(a,pc)&&['LOADK','LOADN','LOADB','LOADNIL'].includes(sibling.op)){
+            requireIR(sibling.op!=='LOADB'||!sibling.c);
+            const rhs=sibling.op==='LOADK'?constant(sibling.k):sibling.op==='LOADN'?lit(sibling.d):
+              sibling.op==='LOADNIL'?lit('nil'):lit(sibling.b?'true':'false');
+            put(a,bin(op==='JUMPIF'?'or':'and',read(a),rhs),sibling.next);
+            i++;continue;
+          }
           // The two LOADBs materialize a comparison rather than an if body.
           if(target===i+2&&sibling.op==='LOADB'&&sibling.c===1&&ops[target].op==='LOADB'){
             const other=ops[target];
@@ -149,7 +219,26 @@ function liftTraceIR(data,staticPlan=false) {
             put(sibling.a,sibling.b?test:negate(test),other.next);
             i=target;continue;
           }
-          if(guard(sibling)&&i+1<end&&
+          // Successive comparisons sharing the same failure edge may load
+          // their own constant in a scratch register between the guards.
+          while(i+2<target&&!isBack(ops[target-1])&&ops[i+1].op==='LOADK'&&guard(ops[i+2])&&
+              ops[i+2].dest===ops[target].pc&&!local(ops[i+1].a,ops[i+1].next)&&
+              [ops[i+2].a,ops[i+2].aux].includes(ops[i+1].a)){
+            regs.set(ops[i+1].a,constant(ops[i+1].k));
+            i+=2;test=bin('and',test,condition(ops[i]));
+          }
+          // A failed first guard falls through to a second comparison.
+          // The other guard can jump directly into the shared true body.
+          const load=ops[i+2], last=ops[i+3];
+          if(op==='JUMPIFNOT'&&sibling?.op==='JUMPIF'&&x.dest===sibling.next&&
+             i+3<end&&load.op==='LOADK'&&last.op==='JUMPIFNOTEQ'&&last.aux===load.a&&
+             last.a!==load.a&&!local(load.a,load.pc)&&!local(load.a,load.next)&&
+             sibling.dest===last.next&&last.dest>last.next&&
+             [sibling,load,last].every(t=>t.line===x.line)){
+            test=bin('or',bin('and',test,read(sibling.a)),bin('==',read(last.a),constant(load.k)));
+            target=index(last.dest);
+            i+=3;
+          }else if(guard(sibling)&&i+1<end&&
             (sibling.dest===x.dest||x.dest===sibling.next)){
             const both=sibling.dest===x.dest;
             const left=both?test:test.kind==='unary'&&test.op==='not '?test.arg:val('unary',{op:'not ',arg:test});
@@ -205,9 +294,9 @@ function liftTraceIR(data,staticPlan=false) {
           case 'LOADK':put(a,constant(k));break;
           case 'MOVE':put(a,read(b));break;
           case 'GETGLOBAL':put(a,ref(key(k)));break;
-          case 'GETUPVAL':put(a,ref(f.up[b]));break;
+          case 'GETUPVAL':put(a,ref(up[b]));break;
           case 'SETGLOBAL':case 'SETUPVAL':
-            stmt('assign',{targets:[ref(op==='SETGLOBAL'?key(k):f.up[b])],v:read(a)});break;
+            stmt('assign',{targets:[ref(op==='SETGLOBAL'?key(k):up[b])],v:read(a)});break;
           case 'NAMECALL':regs.set(a,val('method',{object:read(b),name:key(k)}));break;
           case 'GETTABLEKS':case 'GETTABLE':case 'GETTABLEN':
           case 'SETTABLEKS':case 'SETTABLE':case 'SETTABLEN':{
@@ -231,8 +320,29 @@ function liftTraceIR(data,staticPlan=false) {
           }
           case 'CLOSURE':{
             let at=next;
-            while(i+1<end&&ops[i+1].op==='capture')at=ops[++i].next;
-            const fn=funcs.has(d)?lift(d,depth+1):{params:['...'],body:hole(x)};
+            const descriptors=[];
+            while(i+1<end&&ops[i+1].op==='capture'){
+              const desc=ops[++i];descriptors.push(desc.a);at=desc.next;
+            }
+            const child=funcs.get(d);
+            const bindings=(child?.up||[]).map((name,j)=>{
+              const descriptor=descriptors[j];
+              if(descriptor){
+                requireIR(integer(descriptor)&&descriptor>0&&descriptor<=768);
+                const index=(descriptor-1)%256;
+                if(descriptor>512){requireIR(f.up[index]===name);return up[index];}
+                const l=local(index,pc)||(index===a&&local(a,at));
+                requireIR(l&&f.locals.some(s=>s[0]===index&&s[1]===l.start&&s[3]===name));
+                return l.name;
+              }
+              // Legacy reports carry names only. Decline an ambiguous capture.
+              const possible=f.locals.filter(s=>s[3]===name&&
+                (s[1]<=pc&&pc<s[2]||s[0]===a&&s[1]===at)).map(s=>localNames.get(s));
+              if(f.up.includes(name))possible.push(up[f.up.indexOf(name)]);
+              requireIR(possible.length===1);
+              return possible[0];
+            });
+            const fn=child?lift(d,depth+1,bindings):{params:['...'],body:hole(x)};
             put(a,val('function',fn),at);structures++;break;
           }
           case 'CLOSEUPVALS':break;
@@ -257,7 +367,12 @@ function liftTraceIR(data,staticPlan=false) {
               const targets=Array.from({length:count},(_,j)=>{
                 const l=local(a+j,next);requireIR(l?.start===next);return ref(l.name);
               });
-              stmt('assign',{declare:true,targets,v});
+              const leading=(declarations.get(next)||[]).filter(t=>t[0]<a);
+              const prefix=leading.map(t=>regs.get(t[0]));
+              requireIR(prefix.every(Boolean));
+              if(leading.length)stmt('locals',{targets:[...leading.map(t=>ref(localNames.get(t))),...targets],args:[...prefix,v]});
+              else stmt('assign',{declare:true,targets,v});
+              for(const t of leading)regs.delete(t[0]);
             }
             break;
           }
@@ -268,6 +383,10 @@ function liftTraceIR(data,staticPlan=false) {
         }
       }
       requireIR(!open);
+      if(result>=0){
+        requireIR(!body.length&&regs.has(result)&&site?.a===result);
+        return regs.get(result);
+      }
       return body;
     }
     return {params,body:block(0,ops.length,level)};
@@ -283,14 +402,18 @@ function renderTraceIR(ir,rows){
   const priority=new Map([['or',1],['and',2],['==',3],['~=',3],['<',3],['<=',3],
     ['..',4],['+',5],['-',5],['*',6],['/',6],['//',6],['%',6],['^',8]]);
   const indent=depth=>'    '.repeat(depth);
+  let staticArm=false;
   function line(site,depth,s){
     if((remaining-=s.length+depth*4+1)<0)throw Error('Trace display budget');
     const event=rows[site.before]||rows[0];
     const row=site.before===-1||site.line>0&&event.line!==site.line?{event:'instruction',line:site.line,code:s}:event;
-    blocks.push({row,text:indent(depth)+s});
+    const note=site.planned?' -- static, not observed':staticArm?' -- includes an unobserved expression':'';
+    blocks.push({row,text:indent(depth)+s+note,origin:site.planned?'static':staticArm?'mixed':'inferred'});
+    staticArm=false;
   }
   function expr(v,depth,min=0){
     if(--visits<0||depth>64)throw Error('Trace expression budget');
+    if(v.staticArm)staticArm=true;
     let text,p=10;
     switch(v.kind){
       case 'ref':text=v.name;break;
@@ -334,7 +457,7 @@ function renderTraceIR(ir,rows){
     for(const x of xs){
       const emit=s=>line(x.site,depth,s), show=v=>expr(v,depth);
       switch(x.kind){
-        case 'locals':emit('local '+args(x.targets,depth)+' = '+args(x.args,depth));break;
+        case 'parallel':case 'locals':emit((x.kind==='locals'?'local ':'')+args(x.targets,depth)+' = '+args(x.args,depth));break;
         case 'assign':{
           const left=args(x.targets,depth);
           if(x.declare&&x.v.kind==='function'){
@@ -374,6 +497,542 @@ function renderTraceIR(ir,rows){
   return blocks;
 }
 
+
+// Plan bodies are admitted only from the same instruction layout. Keep the
+// observed-only projection separately, including its holes and event offsets.
+function joinTracePlan(trace,plan){
+  const same=(a,b,from=0)=>a.length===b.length&&a.every((v,i)=>i<from||Object.is(v,b[i]));
+  if(!trace||!plan||trace.version!==1||plan.version!==1||trace.root!==plan.root||
+      trace.run_id&&plan.run_id&&trace.run_id!==plan.run_id)return null;
+  const seen=new Map(trace.functions.map(f=>[f.id,f]));
+  const functions=[];
+  for(const p of plan.functions){
+    const f=seen.get(p.id);
+    if(!f){if(p.ops.some(x=>x[2]))return null;functions.push(p);continue;}
+    if(f.params!==p.params||f.vararg!==p.vararg||f.locals.length!==p.locals.length||
+       f.locals.some((l,i)=>!same(l,p.locals[i]))||!same(f.up,p.up)||
+        f.ops.length!==p.ops.length)return null;
+    const ops=[];
+    for(const [i,y] of p.ops.entries()){
+      const x=f.ops[i];
+      if(y[2]||x[0]!==y[0]||x[1]!==y[1])return null;
+      if(x[2]&&!same(x,y,4))return null;
+      if(x.length===6){
+        const kind={JUMP:'jump',JUMPBACK:'back',FORNLOOP:'loop',FORGLOOP:'loop'}[y[4]];
+        if(x[4]==='capture'?!same(x,y):kind!==x[4]||x[5]!==y[0]+1+y[8])return null;
+      }
+      ops.push(x[2]?x:y);
+    }
+    functions.push({...p,ops});seen.delete(f.id);
+  }
+  return seen.size?null:{...plan,functions};
+}
+
+// Only straight-line, single-definition locals are substitution candidates.
+// An effect or a control edge is a barrier. No coercion or host number parsing.
+function optimizeTraceIR(ir,options={}){
+  const stats={propagate:0,copy:0,fold:0,unused:0};
+  const enabled=name=>options[name]!==false;
+  const finish=body=>({...ir,root:{...ir.root,body},stats:body===xs?{}:stats});
+  const xs=ir.root.body,immutable=new Set(),known=new Map(),copies=new Map();
+  if(ir.holes||ir.structures||xs.some(x=>!['assign','return','effect'].includes(x.kind)||
+    x.kind==='assign'&&(!x.declare||x.targets.length!==1||x.targets[0].kind!=='ref')))return finish(xs);
+  for(const x of xs)if(x.declare){
+    const name=x.targets[0].name;
+    if(immutable.has(name))return finish(xs);
+    immutable.add(name);
+  }
+  let fuel=24000;
+  const active=new Set(),used=new Set();
+  function rewrite(v,depth=0){
+    if(--fuel<0||depth>64)throw Error('optimization budget');
+    if(v.kind==='ref'){
+      let name=v.name;
+      if(enabled('copy')&&copies.has(name)){name=copies.get(name);stats.copy++;}
+      if(enabled('propagate')&&known.has(name)){
+        stats.propagate++;return {...v,kind:'literal',value:known.get(name),from:name};
+      }
+      return name===v.name?v:{...v,name};
+    }
+    if(v.kind!=='binary')return v;
+    const left=rewrite(v.left,depth+1),right=rewrite(v.right,depth+1);
+    if(enabled('fold')&&left.kind==='literal'&&right.kind==='literal'&&
+       [left.value,right.value].every(x=>Number.isSafeInteger(x)&&!Object.is(x,-0))){
+      const a=left.value,b=right.value;
+      const value=v.op==='+'?a+b:v.op==='-'?a-b:v.op==='*'?a*b:null;
+      if(Number.isSafeInteger(value)&&!Object.is(value,-0)){
+        stats.fold++;return {kind:'literal',id:v.id,site:v.site,value,from:[left.id,right.id]};
+      }
+    }
+    return {...v,left,right};
+  }
+  function use(v,depth=0){
+    if(--fuel<0||depth>64)throw Error('liveness budget');
+    if(v.kind==='ref')used.add(v.name);
+    for(const key of ['left','right','object','key','v','arg','callee'])if(v[key])use(v[key],depth+1);
+    for(const item of v.args||v.items||[])use(item,depth+1);
+  }
+  try{
+    const body=[];
+    for(const x of xs){
+      if(x.kind==='effect'||x.site.planned)return finish(xs);
+      if(x.kind==='return'){
+        body.push({...x,args:x.args.map(v=>rewrite(v))});continue;
+      }
+      const name=x.targets[0].name,v=rewrite(x.v);
+      const copy=v.kind==='ref'&&active.has(v.name);
+      if(v.kind==='literal')known.set(name,v.value);
+      else if(copy)copies.set(name,copies.get(v.name)||v.name);
+      else if(v.kind!=='varargs'&&v.kind!=='binary')return finish(xs);
+      active.add(name);
+      body.push({...x,v,discardable:copy||v.kind==='literal'});
+    }
+    const kept=[];
+    for(let i=body.length-1;i>=0;i--){
+      const x=body[i];
+      if(enabled('unused')&&x.discardable&&!used.has(x.targets[0].name)){stats.unused++;continue;}
+      for(const v of x.args||[x.v])use(v);
+      kept.push(x);
+    }
+    if(kept.length)return finish(kept.reverse());
+  }catch{}
+  return {...ir,stats:{}};
+}
+
+
+// A definition identifies a program point, not a runtime instance. Frame IDs
+// in dynamic tapes remain separate. Stop propagation at joins and back edges.
+function traceDefinitions(data){
+  const nodes=[],unresolved=[];
+  let fuel=65536;
+  for(const f of data.functions){
+    const regs=new Map(),joins=new Set(),slots=new Map(),stores=new Map(),captured=new Set();
+    for(const l of f.locals){
+      if(!slots.has(l[0]))slots.set(l[0],[]);
+      slots.get(l[0]).push(l);
+    }
+    const binding=(r,pc)=>slots.get(r)?.find(l=>l[1]<=pc&&pc<l[2]);
+    for(const [pc,next,,,op,a,,c,d] of f.ops){
+      if(/^(JUMP|FOR)/.test(op))joins.add(pc+1+d);
+      if(op==='LOADB'&&c)joins.add(next+c);
+      if(op==='capture'&&a>=257&&a<=512)captured.add(a-257);
+      if(['back','jump','loop'].includes(op))joins.add(a);
+    }
+    let previous=-1;
+    for(const [pc,next,hits,,op,a,b,c,d,aux,k] of f.ops){
+      if(--fuel<0)return {nodes,unresolved,partial:true};
+      if(joins.has(pc)||previous!==pc){regs.clear();stores.clear();}
+      previous=next;
+      if(op==='capture'||!op&&pc===0&&f.vararg)continue;
+      const n={id:nodes.length,proto:f.id,pc,op:op||'unknown',hits,inputs:[],outputs:[]};
+      nodes.push(n);
+      const key=r=>f.id+'/'+r+'/'+(binding(r,pc)?.[1]??'temp');
+      const read=r=>{
+        if(--fuel<0)return;
+        const from=regs.get(r);
+        n.inputs.push({slot:key(r),from:from??null});
+        return nodes[from];
+      };
+      const write=r=>{
+        if(--fuel<0)return;
+        n.outputs.push(f.id+'/'+r+'/'+(binding(r,next)?.[1]??'temp'));
+        regs.set(r,n.id);
+      };
+      if(op==='MOVE'){const v=read(b);n.alias=v?.alias??v?.id;write(a);}
+      else if(op==='NEWTABLE'||op==='DUPTABLE'){n.alias=n.id;write(a);}
+      else if(op==='LOADK'||op==='LOADN'||op==='LOADNIL'||op==='LOADB'){
+        if(op==='LOADK'&&k==null){n.missingLiteral=true;unresolved.push(n.id);}
+        else n.constant=op==='LOADK'?k:op==='LOADN'?d:op==='LOADB'?!!b:null;
+        write(a);
+      }else if(op==='GETVARARGS'){
+        n.input=true;
+        if(!b)regs.clear();
+        for(let i=0;i<b-1;i++)write(a+i);
+      }else if(op==='GETGLOBAL'||op==='GETUPVAL'||op==='CLOSURE'){
+        n.binding=op==='GETGLOBAL'?k:op==='GETUPVAL'?f.id+'/up/'+b:d;write(a);
+        if(op==='GETGLOBAL')stores.clear();
+      }else if(op==='SETGLOBAL'||op==='SETUPVAL'){
+        n.binding=op==='SETGLOBAL'?k:f.id+'/up/'+b;read(a);stores.clear();
+      }else if(/^(GET|SET)TABLE/.test(op)){
+        const get=op.startsWith('GET'),obj=read(b);
+        const field=op.endsWith('KS')?k:op.endsWith('N')?c+1:read(c)?.constant;
+        const table=obj?.alias;
+        if(!get)read(a);
+        if(table!==undefined&&nodes[table]?.alias===table&&field!=null){
+          const at=table+'/'+field;
+          n.table=table;n.field=field;
+          if(get)n.priorWrite=stores.get(at);
+          else stores.set(at,n.id);
+        }else stores.clear();
+        if(get)write(a);
+      }else if(op==='SETLIST'){
+        read(a);for(let i=0;i<c-1;i++)read(b+i);stores.clear();
+      }else if(op==='NAMECALL'){read(b);write(a);write(a+1);stores.clear();}
+      else if(op==='RETURN'||op==='CALL'||op==='CALLFB'){
+        for(let i=0;i<(op==='RETURN'?b-1:Math.max(1,b));i++)read(a+i);
+        if(!b)n.open=true;
+        if(op!=='RETURN'){
+          for(const r of regs.keys())if(r>=a||captured.has(r))regs.delete(r);
+          for(let i=0;i<c-1;i++)write(a+i);
+        }else regs.clear();
+        stores.clear();
+      }else if(op?.startsWith('JUMPIF')){
+        read(a);if(!['JUMPIF','JUMPIFNOT'].includes(op))read(aux);
+      }else if(['NOT','MINUS','LENGTH'].includes(op)){read(b);write(a);}
+      else if(op==='CONCAT'){for(let i=b;i<=c;i++)read(i);write(a);}
+      else if(/^(ADD|SUB|MUL|DIV|MOD|IDIV|POW|AND|OR)K?$/.test(op)){
+        read(b);if(!op.endsWith('K'))read(c);else n.immediate=k;write(a);
+      }else if(op!=='CLOSEUPVALS'){
+        if(!op||!/^JUMP|^FOR|^(jump|back|loop)$/.test(op))unresolved.push(n.id);
+        regs.clear();stores.clear();
+      }
+    }
+  }
+  return {nodes,unresolved,partial:!!unresolved.length||fuel<0};
+}
+
+
+// Full instruction archive. Validate streams once, then seek in bounded
+// blocks without creating a graph object for every instruction in the input.
+function openTraceIndex(data){
+  const check=v=>{if(!v)throw Error('invalid instruction index');};
+  const uint=(x,max=0xffffffff)=>Number.isSafeInteger(x)&&x>=0&&x<=max;
+  const token=r=>{
+    let v=0;
+    for(let k=0;k<35;k+=7){
+      const b=r.buf[r.pos++];check(b!==undefined);
+      v+=(b&127)*2**k;
+      if(b<128){check(v<=0xffffffff);return v;}
+    }
+    throw Error('invalid integer');
+  };
+  function expand(text,size){
+    check(typeof text==='string'&&text.length<=16*1024*1024&&text.length%4!==1);
+    check(uint(size,24*1024*1024)&&size>0);
+    const alpha='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const table=new Int16Array(128).fill(-1);
+    for(let i=0;i<64;i++)table[alpha.charCodeAt(i)]=i;
+    const raw=new Uint8Array(Math.floor(text.length*3/4));
+    let bits=0,n=0,k=0;
+    for(let i=0;i<text.length;i++){
+      const c=table[text.charCodeAt(i)];check(c>=0);
+      bits=(bits<<6)|c;n+=6;
+      if(n>=8){n-=8;raw[k++]=bits>>n;}
+    }
+    check(!(bits&((1<<n)-1)));
+    const dst=new Uint8Array(size),r={buf:raw,pos:0};
+    let at=0;
+    while(r.pos<raw.length){
+      const b=raw[r.pos++];
+      if(b<128){
+        const len=b+1;check(at+len<=size&&r.pos+len<=raw.length);
+        dst.set(raw.subarray(r.pos,r.pos+len),at);
+        r.pos+=len;at+=len;
+      }else{
+        const len=(b&127)+4+(b===255?token(r):0);
+        check(r.pos+2<=raw.length&&at+len<=size);
+        const dist=raw[r.pos++]|(raw[r.pos++]<<8);
+        check(dist>0&&dist<=at);
+        for(let end=at+len;at<end;at++)dst[at]=dst[at-dist];
+      }
+    }
+    check(at===size);return dst;
+  }
+  check(data?.version===1&&uint(data.words,4194304)&&uint(data.sites,data.words)&&data.sites>0&&
+    uint(data.functions,Math.min(data.sites,1048576))&&uint(data.root,1048575)&&
+    Array.isArray(data.ops)&&data.ops.length>0&&data.ops.length<=256);
+  for(const pair of data.ops)check(Array.isArray(pair)&&pair.length===2&&typeof pair[0]==='string'&&
+    /^[A-Z0-9_?]{1,32}$/.test(pair[0])&&(pair[1]===1||pair[1]===2));
+  const code=expand(data.code,data.bytes),visits=expand(data.visits,data.coverageBytes);
+  const view=new DataView(code.buffer),r={buf:code,pos:0};
+  const v={buf:visits,pos:0,left:0,hits:0,first:-1};
+  const stringBytes=q=>{
+    const len=token(q);
+    if(!len)return null;
+    const p=q.pos;q.pos+=len-1;check(q.pos<=code.length);
+    return code.subarray(p,q.pos);
+  };
+  const atom=(q,read=false)=>{
+    const tag=token(q);
+    if(tag===3){
+      const p=q.pos;q.pos+=8;check(q.pos<=code.length);
+      if(read)return view.getFloat64(p,true);
+    }else if(tag===4){
+      const b=stringBytes(q);check(b);if(read)return b;
+    }else if(tag===5||tag===6){
+      const id=token(q);if(read)return tag===5?{proto:id}:{opaqueType:id};
+    }else{check(tag<=2);if(read)return tag===0?null:tag===2;}
+  };
+  const advance=q=>{
+    if(!q.left){
+      q.left=token(q);check(q.left>0);
+      q.hits=token(q);q.first=q.hits?token(q):-1;
+    }
+    --q.left;
+  };
+  const nextLine=(q,line)=>{
+    const z=token(q),n=line+((z>>>1)^-(z&1));check(n>=-1&&n<=2147483647);return n;
+  };
+  // Pages refer into the two streams. No decoded guest expressions or
+  // constants are evaluated. Strings remain byte slices, including NULs.
+  const funcs=new Map();
+  let sites=0,observed=0,steps=0,words=0,opaque=0;
+  for(let f=0;f<data.functions;f++){
+    const id=token(r),size=token(r),params=token(r),vararg=token(r),stack=token(r),lineDefined=token(r);
+    check(id<1048576&&!funcs.has(id)&&size>0&&words+size<=data.words&&params<=255&&vararg<=1&&stack<=255);
+    const name=stringBytes(r),childCount=token(r),children=r.pos;
+    check(childCount<data.functions);
+    for(let i=0;i<childCount;i++)check(token(r)<1048576);
+    const upCount=token(r),up=r.pos;check(upCount<=255);
+    for(let i=0;i<upCount;i++)stringBytes(r);
+    const localCount=token(r),locals=r.pos;
+    for(let i=0;i<localCount;i++){
+      const reg=token(r),a=token(r),b=token(r);
+      check(reg<256&&a<=b&&b<=size);stringBytes(r);
+    }
+    const pool=token(r),constants=[];
+    for(let i=0;i<pool;i++){
+      if(!(i%128))constants.push(r.pos);
+      if(code[r.pos]===6)opaque++;
+      atom(r);
+    }
+    const blocks=[];
+    let line=0,pc=0,executed=0,count=0;
+    while(pc<size){
+      if(!(count%256))blocks.push({pc,line,pos:r.pos,visit:{...v}});
+      line=nextLine(r,line);
+      const op=data.ops[code[r.pos]];check(op);
+      r.pos+=op[1]*4;check(r.pos<=code.length);
+      advance(v);
+      if(v.hits){executed++;steps+=v.hits;check(Number.isSafeInteger(steps));}
+      if(op[1]===2){advance(v);check(!v.hits);}
+      pc+=op[1];count++;
+    }
+    check(pc===size);
+    funcs.set(id,{id,size,params,vararg:!!vararg,stack,lineDefined,name,childCount,children,
+      upCount,up,localCount,locals,pool,constants,blocks,count,executed});
+    words+=size;sites+=count;observed+=executed;
+  }
+  check(!v.left&&r.pos===code.length&&v.pos===visits.length&&sites===data.sites&&
+        words===data.words&&funcs.has(data.root));
+  function info(id){
+    const f=funcs.get(id);check(f);
+    const {size,params,vararg,stack,name,lineDefined,count,executed,pool,childCount,localCount,upCount}=f;
+    return {id,words:size,params,vararg,stack,name,lineDefined,sites:count,observed:executed,pool,childCount,localCount,upCount};
+  }
+  function constant(id,i){
+    const f=funcs.get(id);check(f&&uint(i)&&i<f.pool);
+    const q={buf:code,pos:f.constants[i>>>7]};
+    for(let j=0;j<i%128;j++)atom(q);
+    return atom(q,true);
+  }
+  function bindings(id){
+    const f=funcs.get(id);check(f);
+    const q={buf:code,pos:f.children};
+    const children=Array.from({length:f.childCount},()=>token(q));
+    q.pos=f.up;
+    const up=Array.from({length:f.upCount},()=>stringBytes(q));
+    q.pos=f.locals;
+    const locals=Array.from({length:f.localCount},()=>[token(q),token(q),token(q),stringBytes(q)]);
+    return {children,up,locals};
+  }
+  function page(id,start=0){
+    const f=funcs.get(id);check(f&&uint(start)&&start<f.size);
+    let i=0,end=f.blocks.length;
+    while(i+1<end){
+      const mid=(i+end)>>>1;
+      if(f.blocks[mid].pc<=start)i=mid;else end=mid;
+    }
+    const block=f.blocks[i],q={buf:code,pos:block.pos},cv={...block.visit},rows=[];
+    let {pc,line}=block;
+    const next=f.blocks[i+1]?.pc??f.size;
+    while(pc<next){
+      line=nextLine(q,line);
+      const [op,len]=data.ops[code[q.pos]];
+      const word=view.getUint32(q.pos,true),aux=len===2?view.getUint32(q.pos+4,true):null;
+      q.pos+=len*4;advance(cv);
+      const a=word>>>8&255,b=word>>>16&255,c=word>>>24,d=word>>16;
+      const k=/^(LOADK|DUPCLOSURE|DUPTABLE|GETIMPORT)$/.test(op)?d:
+          /^(LOADKX|GETGLOBAL|SETGLOBAL|GETTABLEKS|SETTABLEKS|NAMECALL|FASTCALL2K)$/.test(op)?aux:
+          /^(ADD|SUB|MUL|DIV|POW|IDIV|MOD|AND|OR)K$/.test(op)?c:
+          /^(SUBRK|DIVRK)$/.test(op)?b:/^JUMPXEQK[NS]$/.test(op)?aux&0xffffff:null;
+      rows.push({pc,next:pc+len,op,a,b,c,d,aux,line,hits:cv.hits,before:cv.first,k});
+      if(len===2)advance(cv);
+      pc+=len;
+    }
+    return {rows,previous:f.blocks[i-1]?.pc,next:next===f.size?undefined:next};
+  }
+  // Convert a requested range back to the same operand layout as trace_ir.
+  // Register propagation starts afresh at a block boundary. The raw pool
+  // stays available via constant() even if a display literal is too large.
+  function printable(bytes,limit=2048){
+    if(!(bytes instanceof Uint8Array)||bytes.length>limit)return null;
+    let s='"';
+    for(const c of bytes)s+=c>=32&&c<=126&&c!==34&&c!==92?String.fromCharCode(c):
+      '\\'+String(c).padStart(3,'0');
+    return s+'"';
+  }
+  function block(id,start=0){
+    const section=page(id,start),ops=[],constants=new Map();
+    for(const r of section.rows){
+      let {op,pc,next,hits,before,a,b,c,d,k,aux,line}=r,value=null;
+      if(k!==null&&uint(k)&&k<funcs.get(id).pool){
+        if(!constants.has(k)){
+          const v=constant(id,k);
+          constants.set(k,typeof v==='number'&&Number.isFinite(v)?v:printable(v));
+        }
+        value=constants.get(k);
+      }
+      if(op==='CAPTURE')ops.push([pc,next,hits,before,'capture',1+a*256+b]);
+      else if(op==='PREPVARARGS')ops.push([pc,next,hits,before]);
+      else{
+        if(op==='NEWCLOSURE'){
+          const f=funcs.get(id);
+          if(!f.childOffsets){
+            const q={buf:code,pos:f.children};
+            f.childOffsets=Array.from({length:f.childCount},()=>token(q));
+          }
+          op='CLOSURE';d=f.childOffsets[d];
+        }
+        if(op==='LOADKX')op='LOADK';
+        ops.push([pc,next,hits,before,op,a,b,c,d,aux??0,value,line]);
+      }
+    }
+    const graph=traceDefinitions({functions:[{id,ops,locals:[],vararg:funcs.get(id).vararg}]});
+    graph.partial ||= section.previous!==undefined||section.next!==undefined;
+    return {...section,ops,graph};
+  }
+  return {root:data.root,functions:funcs.size,sites,words,observed,steps,opaque,info,bindings,constant,page,block,
+    ids:()=>funcs.keys()};
+}
+
+// Window records are partial evidence, never a standalone candidate. PCs
+// stay in the original prototype space, even across missing pages.
+function inspectWindows(data,known,context){
+  const count=x=>Number.isSafeInteger(x)&&x>=0;
+  const check=x=>{if(!x)throw Error('invalid IR window');};
+  check(data?.version===1&&data.partial===true&&count(data.root)&&data.root<1048576&&count(data.evictions)&&
+        count(data.omitted)&&Array.isArray(data.pages)&&data.pages.length<=48);
+  const functions=new Map(),seen=new Set(),sites=new Map(),edges=[],procedures=[];
+  let budget=262144,observed=0,missing=0,regions=0;
+  for(const w of data.pages){
+    const {proto,base,words,params,vararg,ops}=w;
+    check([proto,base,words,params].every(count)&&proto<1048576&&words<=0x7fffffff&&
+          base%64===0&&base<words&&params<256&&typeof vararg==='boolean'&&
+          Array.isArray(ops)&&ops.length>0&&ops.length<=64);
+    const id=proto+'/'+base;
+    check(!seen.has(id));seen.add(id);
+    if(!functions.has(proto))functions.set(proto,{id:proto,params,vararg,words,ops:[],locals:[],up:[]});
+    const f=functions.get(proto);
+    check(f.words===words&&f.params===params&&f.vararg===vararg);
+    for(const x of ops){
+      check(Array.isArray(x)&&(x.length===12||x.length===6));
+      const [pc,next,hits,before,op,a,b,c,d,aux,k,line]=x;
+      check([pc,next,hits].every(count)&&pc>=base&&pc<base+64&&next<=words&&
+        (next===pc+1||next===pc+2)&&(hits?count(before):before===-1));
+      if(x.length===6)check(op==='capture'&&count(a)&&a<=768);
+      else{
+        check((known.has(op)||op==='?')&&[a,b,c].every(r=>count(r)&&r<256)&&Number.isSafeInteger(d)&&
+          count(aux)&&aux<=0xffffffff&&Number.isSafeInteger(line)&&line>=-1&&line<=0x7fffffff&&
+          (!context||proto>data.root||line<=context.source.lines));
+        check(k==null||Number.isFinite(k)||(typeof k==='string'&&k.length<=8194&&(budget-=k.length)>=0));
+        if(/^JUMPIF.+(LT|EQ|LE)$/.test(op))check(aux<256);
+        if(/^(JUMP|FOR)/.test(op)){
+          const to=pc+1+d;
+          check(to>=0&&to<=words);
+          edges.push({proto,pc,to});
+        }
+      }
+      f.ops.push(x);
+      if(hits)observed++;
+      sites.set(proto+'/'+pc,x);
+    }
+  }
+  const bodies=[...functions.values()].sort((a,b)=>a.id-b.id);
+  for(const f of bodies){
+    f.ops.sort((a,b)=>a[0]-b[0]);
+    let next=0;
+    for(const x of f.ops){
+      check(x[0]>=next);
+      if(!next||x[0]!==next)regions++;
+      missing+=x[0]-next;
+      next=x[1];
+    }
+    missing+=f.words-next;
+  }
+  for(const e of edges)e.retained=sites.has(e.proto+'/'+e.to);
+  // Reuse the ordinary lifter for complete leaf functions only. Missing
+  // lexical metadata forbids guessing upvalues, globals or mutable locals.
+  let remaining=32768;
+  for(const f of bodies){
+    if(f.id===data.root||f.words>256||remaining<=0||f.ops.at(-1)[4]!=='RETURN')continue;
+    let pc=f.vararg?1:0;
+    const safe=f.ops.every(([at,next,,,op,a])=>{
+      if(at!==pc||!(/^(LOADK|LOADN|LOADB|LOADNIL|MOVE|NOT|MINUS|LENGTH|CONCAT|RETURN|GETVARARGS|ADD|SUB|DIV|IDIV|MOD|POW|MUL|JUMPIF\w*)$/.test(op))||
+         (a<f.params&&op!=='RETURN'&&!op.startsWith('JUMPIF')))return false;
+      pc=next;return true;
+    });
+    if(!safe||pc!==f.words||f.ops.some(x=>x[4]==='LOADK'&&x[10]==null))continue;
+    const ops=f.vararg?[[0,1,0,0],...f.ops]:f.ops;
+    const locals=Array.from({length:f.params},(_,r)=>[r,f.vararg?1:0,f.words,'arg'+(r+1)]);
+    try{
+      const ir=liftTraceIR({version:1,root:f.id,functions:[{...f,ops,locals}]},'combined');
+      if(ir.holes)continue;
+      const body=renderTraceIR(ir,[{}]).map(b=>'    '+b.text).join('\n');
+      if(!body)continue;
+      const text='function('+ir.root.params.join(', ')+')\n'+body+'\nend';
+      if(text.length<=remaining){procedures.push({proto:f.id,text});remaining-=text.length;}
+    }catch{/* Keep the validated sites when an expression cannot be lifted. */}
+  }
+  const definitions=traceDefinitions({functions:bodies,windowed:true});
+  definitions.partial=true;
+  const {nodes}=definitions;
+  const symbols={ADD:'+',SUB:'-',MUL:'*',DIV:'/',IDIV:'//',MOD:'%',POW:'^',AND:'and',OR:'or'};
+  function describe(n){
+    const x=sites.get(n.proto+'/'+n.pc),op=n.op,base=op.replace(/K$/,'');
+    const arg=i=>{
+      const q=n.inputs[i];
+      if(!q)return '?';
+      const def=nodes[q.from];
+      if(def?.op==='LOADNIL')return 'nil';
+      if(def?.constant!==undefined&&!def.missingLiteral)return literal(def.constant);
+      if(def?.op==='GETGLOBAL'&&typeof def.binding==='string'&&/^"[a-zA-Z_]\w*"$/.test(def.binding))
+        return def.binding.slice(1,-1)+'@'+def.pc;
+      const name='R'+q.slot.split('/')[1];
+      return name+(def?'@'+def.pc:'?');
+    };
+    const literal=k=>k==null?'?':typeof k==='string'?k.slice(0,96).replace(/[\x00-\x1f\u2028\u2029]/g,' '):String(k);
+    const args=n.inputs.slice(0,10).map((_,i)=>arg(i)).join(', ')+(n.inputs.length>10?', …':'');
+    const write='R'+x[5]+'@'+n.pc+' = ';
+    if(symbols[base])return write+arg(0)+' '+symbols[base]+' '+(op===base?arg(1):literal(x[10]));
+    if(op==='RETURN')return 'return'+(n.open?' …':args?' '+args:'');
+    if(op==='CALL'||op==='CALLFB')return (x[7]===1?'':write)+'call '+(args||'R'+x[5])+(n.open?' …':'');
+    if(op==='CLOSURE')return write+'function ƒ'+x[8];
+    if(op.startsWith('JUMPIF'))return op+' '+args+' → '+(n.pc+1+x[8]);
+    if(op.startsWith('SETTABLE'))return op+' '+args+(op.endsWith('KS')?' '+literal(x[10]):'');
+    if(op==='GETVARARGS')return write+'...';
+    return '';
+  }
+  const fragments=[];
+  const display=new Map();
+  for(const n of nodes){
+    const x=sites.get(n.proto+'/'+n.pc);
+    n.origin=n.hits?'observed':'static';
+    const text=describe(n);
+    if(text){
+      display.set(n.id,text);
+      // A locally compiled chunk receives fresh IDs above the primary root.
+      // Its line numbers never point into the parent document.
+      fragments.push({proto:n.proto,pc:n.pc,line:n.proto>data.root?null:x[11],origin:n.origin,text});
+    }
+  }
+  const hot=nodes.filter(n=>n.hits>1).sort((a,b)=>b.hits-a.hits).slice(0,12)
+    .map(({id,proto,pc,op,hits})=>({proto,pc,op,hits,text:display.get(id)}));
+  return {definitions,fragments,procedures,hot,edges,observed,missing,regions,functions:bodies.length,
+    reason:typeof data.reason==='string'?data.reason.slice(0,80):'',
+    evictions:data.evictions,omitted:data.omitted,root:data.root,pages:data.pages.length};
+}
+
 function staticPaths(rows){
   const plan=rows.at(-1)?.static_ir;
   if(!plan)return null;
@@ -386,11 +1045,37 @@ function staticPaths(rows){
   }catch{return null;}
 }
 
+// Use a matching pre-execution plan only to identify a boolean materialization.
+// Never borrow a body, hit count or event index from an unobserved branch.
+function comparisonSlots(trace,plan){
+  if(!trace||!plan||plan.version!==1||trace.root!==plan.root||!Array.isArray(plan.functions)||
+     plan.functions.length>128||!Array.isArray(trace.functions)||trace.functions.length>128)return trace;
+  const byID=new Map(plan.functions.map(f=>[f.id,f]));
+  if(byID.size!==plan.functions.length)return trace;
+  const functions=trace.functions.map(f=>{
+    const p=byID.get(f.id);
+    if(!p||!Array.isArray(p.ops)||p.ops.length!==f.ops.length||p.ops.length>8192||
+       f.ops.some((x,i)=>x[0]!==p.ops[i][0]||x[1]!==p.ops[i][1]||
+          x[2]&&JSON.stringify(x.slice(4))!==JSON.stringify(p.ops[i].slice(4))))return f;
+    let ops=f.ops;
+    for(let i=1;i+1<p.ops.length;i++){
+      const [a,b]=[p.ops[i],p.ops[i+1]], g=f.ops[i-1];
+      if(!g[2]||!g[4]?.startsWith('JUMPIF')||g[0]+1+g[8]!==b[0]||
+         a[4]!=='LOADB'||b[4]!=='LOADB'||a[5]!==b[5]||a[7]!==1||b[7]!==0||
+         ![0,1].includes(a[6])||a[6]+b[6]!==1||!(f.ops[i][2]||f.ops[i+1][2]))continue;
+      if(ops===f.ops)ops=f.ops.slice();
+      for(const j of [i,i+1])if(!ops[j][2])ops[j]=p.ops[j].slice();
+    }
+    return ops===f.ops?f:{...f,ops};
+  });
+  return {...trace,functions};
+}
+
 function decompileTrace(rows){
   const end=rows.at(-1);
   if(end?.event!=='return'||!end.trace_ir)return null;
   try{
-    const ir=liftTraceIR(end.trace_ir);
+    const ir=liftTraceIR(comparisonSlots(end.trace_ir,end.static_ir));
     const blocks=renderTraceIR(ir,rows);
     return blocks.length?{blocks,structures:ir.structures,holes:ir.holes}:null;
   }catch{
@@ -410,6 +1095,13 @@ function mergeTraceCoverage(reports){
   let words=0;
   for(const [run,rows] of reports.entries()){
     const first=rows[0], last=rows.at(-1), ir=last?.trace_ir;
+    check(first?.runtime===header?.runtime&&first?.source_version===header?.source_version&&
+      first?.engine_version===header?.engine_version);
+    const prior=first?.run_id&&reports.slice(0,run).find(r=>r[0]?.run_id===first.run_id);
+    if(prior){
+      check(JSON.stringify(prior)===JSON.stringify(rows));
+      continue; // duplicate import is idempotent
+    }
     check(first?.event==='start'&&first.source_sha256===header.source_sha256&&
       first.isolation===header.isolation&&first.optimization===header.optimization&&
       last?.event==='return'&&ir?.version===1&&ir.root===root&&Array.isArray(ir.functions)&&ir.functions.length<=128);
@@ -433,7 +1125,7 @@ function mergeTraceCoverage(reports){
         if(old){
           check(x[0]===old[0]&&x[1]===old[1]);
           if(!!old[2]===!!x[2])check(JSON.stringify(old.slice(4))===JSON.stringify(x.slice(4)));
-          if(old[2]||!x[2]){old[2]+=x[2];continue;}
+          if(old[2]||!x[2]){check(Number.isSafeInteger(old[2]+x[2]));old[2]+=x[2];continue;}
         }
         dest.ops[i]=x.slice();
         // No event in the primary trace corresponds to a secondary-only PC.
@@ -445,5 +1137,5 @@ function mergeTraceCoverage(reports){
   const ir=liftTraceIR({version:1,root,functions:[...functions.values()]});
   const blocks=renderTraceIR(ir,reports[0]);
   check(blocks.length);
-  return {blocks,structures:ir.structures,holes:ir.holes,runs:reports.length};
+  return {blocks,structures:ir.structures,holes:ir.holes,runs:new Set(reports.map(r=>r[0]?.run_id||r)).size};
 }

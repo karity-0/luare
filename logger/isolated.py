@@ -385,6 +385,8 @@ def retry_effects(data,rc,raw,deadline,*,clean=False):
     except (ValueError,TimeoutError,subprocess.TimeoutExpired,RecursionError,KeyError,TypeError):
         pass
     chosen=other if selected else raw
+    if selected and end.get('ir_windows'):
+        chosen=attach_vm_evidence(chosen,raw)
     if not selected and retry.get('status')=='limit' and tail.get('vm_ir'):
         chosen=attach_vm_evidence(chosen,other)
     first,sep,rest=chosen.partition(b'\n')
@@ -404,12 +406,20 @@ def attach_vm_evidence(chosen, earlier):
     # IDs or branch coverage across workers. Retain a separate diagnostic.
     before=json.loads(earlier.rstrip(b'\n').rsplit(b'\n',1)[-1])
     tape=before.get('vm_evidence',{}).get('tape') or before.get('vm_ir')
-    if not tape:return chosen
+    windows=before.get('prior_windows') or before.get('ir_windows')
+    archive=before.get('prior_index') or before.get('ir_index')
+    if not tape and not windows and not archive:return chosen
     head,sep,last=chosen.rstrip(b'\n').rpartition(b'\n')
     if not sep:return chosen
     end=json.loads(last)
-    end['vm_evidence']={'source':'separate worker','tape':tape}
+    if tape:end['vm_evidence']={'source':'separate worker','tape':tape}
+    if windows:end['prior_windows']=windows
+    if archive:end['prior_index']=archive
     out=head+sep+json.dumps(end,separators=(',',':')).encode()+b'\n'
+    if len(out)>16*MIB and archive:
+        end.pop('prior_index')
+        end['prior_index_omitted']='report capacity'
+        out=head+sep+json.dumps(end,separators=(',',':')).encode()+b'\n'
     return out if len(out)<=16*MIB else chosen
 
 def retry_compact(data,rc,raw,deadline):
@@ -647,7 +657,9 @@ def _collect(data, binary, *, replay_seed=None, clean=False, local_source=True):
     if clean and binary=='logger-linux':
         rc,raw=capture(data,binary=binary,replay_seed=replay_seed,limit=CLEAN_INITIAL_STEPS,local_source=local_source)
     else:
-        rc,raw=capture(data,binary=binary,replay_seed=replay_seed,local_source=local_source and binary=='logger-linux')
+        kwargs = {'static_plan': True} if binary=='logger-linux' else {}
+        rc,raw=capture(data,binary=binary,replay_seed=replay_seed,
+                       local_source=local_source and binary=='logger-linux',**kwargs)
     if binary=='logger-linux':
         if rc==1:return retry_geometry(data,rc,raw,deadline,False)
         if clean:return clean_retry(data,rc,raw,deadline)
@@ -682,30 +694,158 @@ def _collect(data, binary, *, replay_seed=None, clean=False, local_source=True):
                     pending.append((64,32))
     return rc,annotate_layout(raw,first,attempts)
 
+def visited_ir(tail):
+    """Retained sites in this execution only. Exclude static and retry data."""
+    for f in tail.get('trace_ir',{}).get('functions',[]):
+        for op in f['ops']:
+            if op[2]:yield f['id'],op[0],op[2]
+    for p in tail.get('ir_windows',{}).get('pages',[]):
+        for op in p['ops']:
+            if op[2]:yield p['proto'],op[0],op[2]
+
+
+def indexed_visits(archive):
+    """One low bit per word. Compare only archives with the same immutable stream."""
+    import base64
+    size,words=archive['coverageBytes'],archive['words']
+    if not (0<size<=24*MIB and 0<words<=4*MIB):raise ValueError('coverage size')
+    raw=base64.b64decode(archive['visits']+'===',validate=False)
+    def token(buf,i):
+        n=0
+        for shift in range(0,35,7):
+            if i>=len(buf):break
+            b=buf[i]
+            i+=1
+            n|=(b&127)<<shift
+            if b<128:return n,i
+        raise ValueError('coverage integer')
+    buf=bytearray()
+    i=0
+    while i<len(raw):
+        tag=raw[i]
+        i+=1
+        if tag<128:
+            n=tag+1
+            if i+n>len(raw) or len(buf)+n>size:raise ValueError('coverage literal')
+            buf.extend(raw[i:i+n])
+            i+=n
+        else:
+            n=tag-128+4
+            if tag==255:
+                extra,i=token(raw,i)
+                n+=extra
+            if i+2>len(raw) or len(buf)+n>size:raise ValueError('coverage copy')
+            back=raw[i]+256*raw[i+1]
+            i+=2
+            if not 0<back<=len(buf):raise ValueError('coverage distance')
+            pos=len(buf)-back
+            if n<=back:buf.extend(buf[pos:pos+n])
+            else:buf.extend((buf[pos:]*((n+back-1)//back))[:n])
+    if len(buf)!=size:raise ValueError('coverage length')
+    mask=bytearray(words)
+    i=offset=0
+    while i<len(buf):
+        n,i=token(buf,i)
+        hits,i=token(buf,i)
+        if not 0<n<=words-offset:raise ValueError('coverage run')
+        if hits:
+            _,i=token(buf,i)
+            mask[offset:offset+n]=b'\1'*n
+        offset+=n
+    if offset!=words:raise ValueError('coverage words')
+    return int.from_bytes(mask,'little')
+
+
+def same_index(a,b):
+    return bool(a and b and all(a.get(k)==b.get(k) for k in
+                ('version','root','functions','sites','words','bytes','ops','code')))
+
+
+def observations(records, *, indexed=None):
+    """Only stable scalar observations, scoped to this worker, never handles."""
+    import hashlib
+    tail=records[-1]
+    def fingerprint(values):
+        return hashlib.sha256(json.dumps(values,separators=(',',':')).encode()).hexdigest()
+    ordered=[(r['event'],r.get('thread'),r.get('proto'),r.get('pc'),r.get('destination'),r.get('result'))
+             for r in records if r['event'] in ('step','condition')]
+    detail=tail.get('detail_trace',{})
+    # In summary mode the tape can distinguish call order even when counts agree.
+    tape=[(op[2],op[4],op[5],op[7],op[12]) for op in detail.get('ops',[]) if len(op)>=13]
+    counts=sorted((r['proto'],r['pc'],r['target'],r['jumps'],r['passes'],r['unknown'])
+                  for r in records if r['event']=='branch_summary')
+    outputs=[r['code'] for r in records if r['event']=='output']
+    effects=[(r['event'],r.get('code')) for r in records if r['event'] in ('call','write','source_load')]
+    archive=tail.get('ir_index')
+    if archive and indexed is None:indexed=indexed_visits(archive)
+    sites=[] if archive else sorted(visited_ir(tail))
+    visited=indexed.bit_count() if archive else len(sites)
+    missing=[]
+    if any(r['event']=='condition_limit' for r in records):missing.append('sampled')
+    if detail.get('clipped'):missing.append('detail clipped')
+    if not ordered and not tape:missing.append('no order')
+    if not visited:missing.append('no instruction coverage')
+    elif not archive and tail.get('ir_windows'):missing.append('partial instruction coverage')
+    if tail.get('summary_partial'):missing.append('partial summary')
+    summary=dict(counts=counts[:64],outputs=[s[:256] for s in outputs[:16]],
+                 order=ordered[:64],sites=visited,terminal=tail['event'],missing=missing,
+                 result=tail.get('code','')[:256],events=len(records),
+                 clipped=len(counts)>64 or len(outputs)>16 or len(ordered)>64 or
+                 any(len(s)>256 for s in outputs) or len(tail.get('code',''))>256)
+    marks={k:fingerprint(v) for k,v in dict(summary=counts,order=[ordered,tape],
+           outputs=outputs,effects=effects,result=tail.get('code'),visits=sites,missing=missing).items()}
+    if archive:
+        digest=hashlib.sha256(archive['code'].encode('ascii'))
+        digest.update(b'|')
+        digest.update(archive['visits'].encode('ascii'))
+        marks['visits']=digest.hexdigest()
+    return summary,marks
+
+
 def explore(data):
     """Separate workers, one primary event stream, bounded coverage deltas."""
     deadline=time.monotonic()+23
     seed=int.from_bytes(os.urandom(6),'little')
     rc,raw=capture(data,replay_seed=seed,deadline_cap=deadline,static_plan=True,local_source=True)
     lines=raw.splitlines()
-    if not lines or len(raw)>10*MIB:return rc,raw
+    if not lines:return rc,raw
+    attempts=[]
+    extra=[]
+    def finish(reason,covered=False):
+        metadata=dict(attempts=attempts,added=extra,stop=reason,static_sites_covered=covered)
+        if len(raw)>10*MIB:
+            out=with_header(raw,exploration_stop=reason)
+        else:
+            end['exploration']=metadata
+            lines[-1]=json.dumps(end,ensure_ascii=True,separators=(',',':')).encode()
+            out=b'\n'.join(lines)+b'\n'
+        return rc,out if len(out)<=16*MIB else raw
+    if len(raw)>10*MIB:return finish('primary size limit')
     end=json.loads(lines[-1])
-    if rc or end.get('event')!='return':return rc,raw
+    if rc or end.get('event')!='return':return finish('primary incomplete')
     primary=end.get('trace_ir',{})
     def coverage(tail):
-        return {(f['id'],op[0]) for f in tail.get('trace_ir',{}).get('functions',[])
-                for op in f['ops'] if op[2]}
+        return {(proto,pc) for proto,pc,hits in visited_ir(tail)}
     def branches(records):
         return {(r['proto'],r['pc'],r['destination']) for r in records
                 if r['event']=='condition' and 'destination' in r}
     def risky(records):
         return any(r['event'] in ('blocked','task_error','callback_error','limit') for r in records)
     records=list(map(json.loads,lines))
-    if risky(records):return rc,raw
+    if risky(records):return finish('primary blocked or callback failure')
+    base_index=end.get('ir_index')
+    bitmap=indexed_visits(base_index) if base_index else None
     seen=coverage(end)
     edges=branches(records)
-    if not edges and not end.get('vm_ir'):return rc,raw
+    if not edges and not end.get('vm_ir') and not any(r['event']=='branch_summary' for r in records):
+        return finish('no recorded decision')
+    _,primary_marks=observations(records,indexed=bitmap)
+    fingerprints={tuple(primary_marks.values())}
     root=next((f for f in primary.get('functions',[]) if f['id']==primary.get('root')),None)
+    window=end.get('ir_windows',{})
+    if not root and window:
+        root=dict(id=window['root'],locals=[],ops=[
+            op for p in window['pages'] if p['proto']==window['root'] for op in p['ops'] if op[2]])
     vararg=bool(root and any(len(op)>4 and op[4]=='GETVARARGS' for op in root['ops']))
     static=end.get('static_ir',{})
     reachable_candidates={(f['id'],op[0]) for f in static.get('functions',[])
@@ -714,8 +854,6 @@ def explore(data):
         len(op)>5 and op[4]=='GETVARARGS' and op[5]==reg and op[1]==start for op in root['ops'])} if root else set()
     rng=not static or any(len(op)==12 and op[10] in ('"random"','"Random"','"randomseed"','"noise"')
         for f in static.get('functions',[]) for op in f['ops'])
-    attempts=[]
-    extra=[]
     planned=[]
     tried=set()
     def schedule(records):
@@ -746,41 +884,70 @@ def explore(data):
         if vararg:planned.insert(2,(None,9))
     size=0
     while planned and len(attempts)<7 and time.monotonic()+0.2<deadline:
-        if reachable_candidates and reachable_candidates<=seen:break
         arg,replay=planned.pop(0)
         tried.add(arg)
-        trial=dict(arg=arg,seed=replay)
+        trial=dict(arg=arg,seed=replay,trial=len(attempts)+1,retained=False)
         attempts.append(trial)
         try:
             code,buf=capture(data,limit=2000000,replay_seed=replay,probe_arg=arg,local_source=True,
                              deadline_cap=min(deadline,time.monotonic()+2.5))
         except (ValueError,TimeoutError,subprocess.TimeoutExpired):
-            trial['status']='budget'
+            trial.update(status='budget',reason='worker budget')
             break
+        trial.update(exit=code,bytes=len(buf))
         if code or len(buf)>4*MIB:
-            trial['status']='incomplete'
+            trial.update(status='incomplete',reason='size limit' if len(buf)>4*MIB else 'incomplete')
+            if buf and len(buf)<=4*MIB:
+                last=json.loads(buf.splitlines()[-1])
+                trial['terminal']=last.get('event')
+                trial['stop']=str(last.get('reason',''))[:160]
             if code==3:break
             continue
         other=list(map(json.loads,buf.splitlines()))
         if not other or other[-1].get('event')!='return' or risky(other):
-            trial['status']='skipped'
+            trial.update(status='skipped',reason='blocked or incomplete')
             continue
         tail=other[-1]
         covered=coverage(tail)
         new=branches(other)
-        trial.update(status='return',sites=len(covered-seen),edges=len(new-edges))
-        if not trial['sites'] and not trial['edges']:continue
-        fragment={k:tail[k] for k in ('trace_ir','vm_ir') if k in tail}
-        fragment['trial']=len(attempts)
-        size+=len(json.dumps(fragment))
-        if size>2*MIB:break
+        archive=tail.get('ir_index')
+        current=indexed_visits(archive) if archive else None
+        shared=same_index(base_index,archive)
+        added_sites=(current&~bitmap).bit_count() if shared else len(covered-seen)
+        trial.update(status='return',sites=added_sites,edges=len(new-edges))
+        if base_index or archive:trial['comparable_index']=shared
+        observed,marks=observations(other,indexed=current)
+        changes=[k for k,v in marks.items() if primary_marks[k]!=v]
+        if trial['sites']:changes.append('site')
+        if trial['edges']:changes.append('destination')
+        trial.update(changes=changes,missing=observed['missing'],events=len(other))
+        signature=tuple(marks.values())
+        if signature in fingerprints and not trial['sites'] and not trial['edges']:
+            trial['reason']='duplicate'
+            continue
+        fragment={k:tail[k] for k in ('trace_ir','ir_windows','vm_ir') if k in tail}
+        if tail.get('ir_index'):
+            # Only the immutable stream can be shared across workers.
+            if shared:
+                fragment['index_coverage']={k:archive[k] for k in ('coverageBytes','visits')}
+            else:fragment['ir_index']=archive
+        fragment.update(trial=len(attempts),observations=observed)
+        cost=len(json.dumps(fragment))
+        if size+cost>2*MIB:
+            trial['reason']='retention limit'
+            break
+        size+=cost
+        fingerprints.add(signature)
+        trial.update(reason='retained',retained=True)
         extra.append(fragment)
-        seen.update(covered)
+        if shared:bitmap|=current
+        if shared or not (base_index or archive):seen.update(covered)
         edges.update(new)
         schedule(other)
-    end['exploration']={'attempts':attempts,'added':extra}
-    lines[-1]=json.dumps(end,ensure_ascii=True,separators=(',',':')).encode()
-    return rc,b'\n'.join(lines)+b'\n'
+    stop=('inputs exhausted' if not planned else 'trial limit' if len(attempts)>=7 else 'deadline')
+    if attempts and attempts[-1]['reason'] in ('worker budget','retention limit'):stop=attempts[-1]['reason']
+    if attempts and attempts[-1].get('exit')==3:stop='worker limit'
+    return finish(stop,bool(not window and reachable_candidates and reachable_candidates<=seen))
 
 
 if __name__=='__main__':

@@ -1,0 +1,14 @@
+#analysis-overview{width:min(960px,94vw);height:min(720px,85vh);padding:0;color:#d6deeb;background:#101318;border:1px solid #394350;border-radius:10px}
+#analysis-overview::backdrop{background:#05080cb5}
+#analysis-overview header{display:flex;align-items:center;gap:5px;padding:11px;border-bottom:1px solid #2a303c;overflow:auto}
+#analysis-overview header button:nth-last-child(2){margin-left:auto}
+#analysis-overview button[aria-pressed=true]{color:#80dfc2;border-color:#43856f}
+#analysis-content{height:calc(100% - 58px);overflow:auto;padding:18px;box-sizing:border-box;font:13px/1.65 "Segoe UI",sans-serif}
+#analysis-content pre,#analysis-content>button{font:13px/1.55 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left}
+#analysis-content pre{color:#c1cee0}
+#analysis-content h3{margin:18px 0 6px;font-size:13px}
+#analysis-content strong{color:#80dfc2}
+#analysis-content>button{display:block;width:100%;height:auto;background:transparent;border:0;padding:3px 0;color:#abc9ee}
+#analysis-content>button:hover{background:#1a2532}
+#analysis-content>div{overflow-wrap:anywhere}
+#analysis-open{flex:none}

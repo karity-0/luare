@@ -24,6 +24,8 @@ Activate the desktop environment with `.venv\Scripts\activate.bat` in Command Pr
 python -B -m unittest discover -s tests -t .
 node tests/test_execution.cjs
 node tests/test_trace_ir.cjs
+node tests/test_analysis.cjs
+python3 -B -m unittest tests.regression.test_workers tests.regression.test_exploration  # Linux or WSL
 ```
 
 From `logger/`, run `python -B -m unittest tests` for native tests and `python3 -B -m unittest check_isolation` in Linux or WSL for worker tests. The bot has a [separate test environment](../discord-bot/README.md).

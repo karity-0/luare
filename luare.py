@@ -100,7 +100,9 @@ class PluginManager:
                 with self.lock:
                     if self._job_number != job_number:
                         return
-                    self.job = {"status": "complete", "plugin_id": plugin_id, "result": result, "error": None, "details": payload.get("details", {})}
+                    self.job = {"status": "complete", "plugin_id": plugin_id, "result": result, "error": None, "details": payload.get("details", {}),
+                                "source_sha256": hashlib.sha256(snapshot).hexdigest() if snapshot is not None else None,
+                                "result_sha256": hashlib.sha256(result.encode()).hexdigest()}
             except Exception as exc:
                 with self.lock:
                     if self._job_number != job_number:
@@ -293,7 +295,9 @@ class IntegratedApplication:
             page = report_page(path, luau_backend.MAX_REPORT)
             project_path = source = flow_text = None
         else:
-            source = path.read_text(encoding="utf-8-sig")
+            from analysis_context import normalize
+            source_bytes = path.read_bytes()
+            source = normalize(source_bytes)
             statements = normalize_source(source)
             metadata = annotate(statements)
             project_path = path.with_suffix(".luare.json")
@@ -304,7 +308,7 @@ class IntegratedApplication:
                 except json.JSONDecodeError:
                     existing_project = None
             project = build_project(path, statements, existing_project)
-            page = render_html(statements, metadata, path.name, live_debug=True, source_text=source, app_mode=True, project_data=project)
+            page = render_html(statements, metadata, path.name, live_debug=True, source_text=source, app_mode=True, project_data=project, source_bytes=source_bytes)
 
             flow_text = render_lua(statements)
         digest = hashlib.blake2s(str(path).encode("utf-8"), digest_size=6).hexdigest()
@@ -485,6 +489,8 @@ class IntegratedApplication:
             state["devirtualization_status"] = plugin_job.get("status")
             if plugin_job.get("plugin_id") == "lua-deobfuscator" and plugin_job.get("status") == "complete":
                 if plugin_job.get("details", {}).get("decompiled"):
+                    state["dynamic_result"] = state["reconstructed"]
+                    state["static_result"] = plugin_job.get("result")
                     state["reconstructed"] = plugin_job.get("result", state["reconstructed"])
                 else:
                     state["devirtualization_status"] = "partial"
