@@ -7,8 +7,130 @@ from vm_eval import LuaTable as _LuaTable, LuaFunction as _LuaFunction
 from vm_classify import Rec as _Rec, REC as _REC
 
 
-# 인터프리터 시그니처: function(h,U,y,q)local <regs>while h do if h<...
-_SIG = re.compile(r"function\((\w),(\w),(\w),(\w)\)local ([\w,]+?)\s*while \1 do")
+def has_state_tree(ctx):
+    """Constant folding alone does not recover a remaining state dispatcher."""
+    for loop in ctx.walk():
+        if loop.type != "while_statement" or loop.named_child_count != 2:
+            continue
+        state, body = loop.named_children
+        if state.type != "identifier" or body.named_child_count != 1:
+            continue
+        stack = [body]
+        tests = 0
+        while stack:
+            node = stack.pop()
+            if node.type in ("block", "else_statement"):
+                stack.extend(node.named_children)
+            elif node.type in ("if_statement", "elseif_statement"):
+                cond = node.named_children[0]
+                if cond.type != "binary_expression" or cond.child_count != 3:
+                    continue
+                left, op, right = map(ctx.text, cond.children)
+                if op in ("<", ">") and ctx.text(state) in (left, right):
+                    tests += 1
+                    if tests >= 4:
+                        return True
+                    stack.extend(node.named_children[1:])
+    return False
+
+
+def dispatcher(src):
+    """Recognise the instruction fetch and the selector, independent of names."""
+    from ts_utils import TSContext
+
+    ctx = TSContext(src)
+    if ctx.root.has_error:
+        return
+    for loop in ctx.walk():
+        if loop.type != "while_statement" or loop.named_child_count != 2:
+            continue
+        cond, body = loop.named_children
+        if loop.parent.type != "block" or loop.parent.parent.type not in (
+            "function_definition",
+            "function_declaration",
+        ):
+            continue
+        params = ctx.first_child(loop.parent.parent, "parameters")
+        if not params:
+            continue
+        args = list(map(ctx.text, params.named_children))
+        statements = body.named_children
+        branch = ctx.first_child(body, "if_statement")
+        if not branch:
+            continue
+        if cond.type == "identifier" and len(args) == 4 and args[0] == ctx.text(cond):
+            decl = loop.prev_named_sibling
+            if not decl or decl.type != "variable_declaration":
+                continue
+            variables = ctx.first_child(decl, "variable_list")
+            if variables and len(_comparisons(ctx, branch, args[0], "<")) >= 2:
+                return dict(
+                    pc=args[0],
+                    args=args,
+                    regs=list(map(ctx.text, variables.named_children)),
+                    offset=loop.start_byte,
+                )
+        if cond.type != "true" or len(statements) < 4:
+            continue
+        fetch, advance, decode = map(_assignment, statements[:3])
+        if not (fetch and advance and decode):
+            continue
+        row, load = fetch
+        pc, step = advance
+        opcode, field = decode
+        if (
+            load.type != "bracket_index_expression"
+            or field.type != "bracket_index_expression"
+            or step.type != "binary_expression"
+        ):
+            continue
+        if list(map(ctx.text, step.children)) != [ctx.text(pc), "+", "1"]:
+            continue
+        if ctx.text(load.named_children[-1]) != ctx.text(pc) or list(
+            map(ctx.text, field.named_children)
+        ) != [ctx.text(row), "1"]:
+            continue
+        codes = _comparisons(ctx, branch, ctx.text(opcode), "==")
+        if len(codes) >= 4:
+            return dict(
+                pc=ctx.text(pc),
+                code=ctx.text(load.named_children[0]),
+                opcode=ctx.text(opcode),
+                opcodes=sorted(codes),
+                offset=loop.start_byte,
+            )
+
+
+def _assignment(stmt):
+    if stmt.type == "assignment_statement" and stmt.named_child_count == 2:
+        left, right = stmt.named_children
+        if (
+            left.named_child_count == right.named_child_count == 1
+            and left.named_children[0].type == "identifier"
+        ):
+            return left.named_children[0], right.named_children[0]
+
+
+def _comparisons(ctx, root, name, operator):
+    seen = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type not in (
+            "if_statement",
+            "elseif_statement",
+            "else_statement",
+            "block",
+        ):
+            continue
+        stack.extend(node.named_children)
+        expr = node.named_children[0] if node.named_child_count else None
+        if not expr or expr.type != "binary_expression" or expr.child_count != 3:
+            continue
+        left, op, right = map(ctx.text, expr.children)
+        if op == operator and left == name and right.isdecimal() and len(right) < 10:
+            seen.add(int(right))
+    return seen
 
 
 # Luau 복합대입 `x op= y`(WeareDevs 가 Roblox/Luau 용으로 빌드하면 VM 코드에 등장)은
@@ -25,7 +147,7 @@ def _desugar_compound(src: str) -> str:
 def _looks_prometheus(src: str) -> bool:
     s = src.lower()
     return ("wearedevs.net/obfuscator" in s or "prometheus" in s
-            or bool(_SIG.search(src)))
+            or bool(dispatcher(_desugar_compound(src))))
 
 
 class _Halt(BaseException):
@@ -48,20 +170,18 @@ def _capture(src: str):
     """(it, while_env, body, entry_pc, names) | None.
 
     names = dict(PC,ARGS,UPV,regs[34],reg_idx{name->id},heap,Xget,helpers{ids})."""
-    m = _SIG.search(src)
-    if not m:
+    info = dispatcher(src)
+    if not info or "regs" not in info:
         return None
-    PC, ARGS, UPV, Q = m.group(1), m.group(2), m.group(3), m.group(4)
-    regs = [r for r in m.group(5).split(",") if r]
+    PC, ARGS, UPV, Q = info["args"]
+    regs = info["regs"]
 
     from vm_eval import Interp, Env
     it = Interp(src, max_steps=400_000_000)
     ow = it.exec_while
 
     def tw(n, env):
-        t = it.txt(n)
-        # 디스패치 = 인터프리터의 `while PC do if PC<... ` (거대한 이진탐색 본문).
-        if (len(t) > 4000 and t.count("if ") > 20
+        if (n.start_byte == info["offset"]
                 and env.get(PC) is not None
                 and isinstance(env.get(PC), (int, float))):
             raise _Halt(env, n, env.get(PC))
@@ -792,6 +912,9 @@ def _analyze(src, out):
 
 def to_ir(src: str) -> dict | None:
     """Prometheus / WeareDevs -> universal IR(디컴파일 가능). 실패 시 None."""
+    info = dispatcher(src)
+    if info and "opcodes" in info:
+        return {"target": "prometheus", "dispatcher": info}
     if not _looks_prometheus(src):
         return None
     import vm_classify

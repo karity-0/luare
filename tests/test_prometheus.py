@@ -13,6 +13,35 @@ def source(name):
 
 
 class CorpusTests(unittest.TestCase):
+    def test_unresolved_dispatch(self):
+        for name in ("Medium", "Strong"):
+            raw = source(name)
+            for options in ({}, {"decompile": True}):
+                with self.subTest(name=name, options=options):
+                    result, details = transform(raw, options)
+                    self.assertEqual(details["kind"], "unsupported")
+                    self.assertTrue(result == raw)
+
+    def test_dispatcher(self):
+        raw = source("Vmify")
+        out, d = transform(raw, {"decompile": True})
+        self.assertEqual(d["kind"], "unsupported")
+        self.assertTrue(out == raw)
+        self.assertIn("VM dispatcher", d["views"])
+        from vm_frontend_prometheus import dispatcher
+        info = dispatcher(raw)
+        self.assertGreater(len(info["opcodes"]), 30)
+        self.assertIsNone(dispatcher("--[[" + raw + "]]"))
+        self.assertIsNone(dispatcher(source("Cff")))
+        self.assertIsNone(dispatcher(raw.replace("B=B+1", "B=B-1")))
+        legacy = """return function(counter, args, up, env)
+        local foo, bar
+        while counter do
+          if counter < 40 then if counter < 20 then counter=nil else counter=1 end
+          else counter = 2 end
+        end end"""
+        self.assertEqual(dispatcher(legacy)["pc"], "counter")
+
     def test_cff_recovery(self):
         for name in ("Weak", "Cff"):
             with self.subTest(name=name):

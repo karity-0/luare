@@ -175,6 +175,9 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
         ir = vm_frontends.to_ir_any(source, result)
         if ir is None:
             details["notes"].append("No supported VM detected.")
+        elif "dispatcher" in ir and "functions" not in ir:
+            details["views"]["VM dispatcher"] = json.dumps(ir["dispatcher"], indent=2)
+            details["notes"].append("Instruction dispatcher detected. Opcode semantics unresolved.")
         elif "functions" not in ir:
             details["views"]["Raw IR"]=json.dumps(ir, ensure_ascii=False, indent=2)
         elif ir.get("observed_only"):
@@ -194,6 +197,13 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
             details["kind"]="unsupported"
             details["notes"].append("No complete recovery. Original source retained.")
             result=source
+    if details["kind"] == "transformed" and "unflatten-cff" not in details["passes"]:
+        from vm_frontend_prometheus import has_state_tree
+        if has_state_tree(parse(result)):
+            details["kind"] = "unsupported"
+            details["notes"].append("State dispatcher unresolved. Original source retained.")
+            details["views"]["Static source"] = result
+            result = source
     return finish(result)
 
 
