@@ -79,6 +79,15 @@ The policy applies to the worker. Local plugins and the desktop app run with you
 - [Logger reference](logger/README.md) covers native commands, resource limits and event fields.
 - [Development tools](tools/README.md) covers benchmarks, API data and Studio comparisons.
 
+## Continuous integration
+
+The [Tests workflow](.github/workflows/tests.yml) runs on pushes and pull requests. Verbose unittest logs record each skipped test and its reason.
+
+- Linux runs the full Python and JavaScript suites, including both isolated workers. The bundled patched Lua 5.3.6 also provides `lua` on PATH. The Windows launch, system ICU and job limit tests require Windows.
+- Windows runs the desktop and native suites. Linux runs the VM IR and worker regression modules because they use isolated workers. Tests that require a patched Lua executable or a Lua 5.3 interpreter on PATH can skip on Windows.
+
+Linux requires Landlock ABI 3 or newer. A failed ABI check or worker verification fails the job.
+
 ## License
 
 luaRE is licensed under the [MIT License](LICENSE). Bundled components retain their own notices. See [third-party notices](THIRD_PARTY.md).

@@ -1,0 +1,76 @@
+name: Tests
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Require Landlock ABI 3 or newer
+        run: |
+          gcc -x c -o "$RUNNER_TEMP/landlock" - <<'C'
+          #include <linux/landlock.h>
+          #include <stdio.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+          int main(void) {
+              long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+              if (abi < 0) perror("landlock_create_ruleset");
+              printf("Landlock ABI %ld (minimum 3)\n", abi);
+              return abi < 3;
+          }
+          C
+          "$RUNNER_TEMP/landlock"
+      - name: Install dependencies and build both isolated workers and native logger
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build libicu-dev libzstd-dev libgcrypt20
+          python3 install.py
+          make -C vendor/lua-5.3.6/src -j2 generic
+          echo "$PWD/vendor/lua-5.3.6/src" >> "$GITHUB_PATH"
+      - name: Desktop and integration tests
+        run: .venv/bin/python -B -m unittest discover -s tests -t . -v
+      - name: JavaScript tests
+        run: |
+          for f in tests/test_{execution,trace_ir,analysis,recovery}.cjs; do node "$f" || exit 1; done
+      - name: Native and isolation tests
+        working-directory: logger
+        run: |
+          ../.venv/bin/python -B -m unittest tests -v
+          ../.venv/bin/python -B -m unittest check_isolation -v
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build desktop and native logger
+        env:
+          CC: clang
+          CXX: clang++
+        run: python install.py --desktop --native
+      - name: Desktop tests
+        # test_vm_ir and regression.test_workers exercise the isolated Linux workers.
+        run: >-
+          .venv/Scripts/python.exe -B -m unittest -v
+          tests.test_workbench tests.test_lua_flow tests.test_plugin
+          tests.test_semantics tests.test_symbolic_recovery
+          tests.integration.test_analysis tests.regression.test_exploration
+      - name: Native tests
+        working-directory: logger
+        run: ../.venv/Scripts/python.exe -B -m unittest tests -v
