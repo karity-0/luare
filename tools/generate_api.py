@@ -21,7 +21,8 @@ def generate(source):
         parent=row["Superclass"]
         parent="" if parent=="<<<ROOT>>>" else name(parent)
         service="true" if "Service" in row.get("Tags",[]) else "false"
-        out.append('    {"%s","%s",%s},'%(name(row["Name"]),parent,service))
+        not_creatable="true" if "NotCreatable" in row.get("Tags",[]) else "false"
+        out.append('    {"%s","%s",%s,%s},'%(name(row["Name"]),parent,service,not_creatable))
     out+=['};','static constexpr EnumEntry itemsDB[]={']
     enums=[]
     offset=0

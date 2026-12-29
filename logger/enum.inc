@@ -1,5 +1,5 @@
 // Data-only catalog. No service implementation or network access is loaded.
-struct ClassEntry { string_view name,parent; bool service; };
+struct ClassEntry { string_view name,parent; bool service,notCreatable; };
 struct EnumAlias {int group; string_view name; int item;};
 struct EnumEntry { string_view name; int value; };
 struct EnumType { string_view name; int first,count; };

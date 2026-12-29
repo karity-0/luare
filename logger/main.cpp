@@ -3646,7 +3646,9 @@ int newInstance(lua_State* L) {
     const string klass(bytes(L,1).substr(0,bytes(L,1).find(char(0))));
     if(klass.empty())luaL_error(L,"expected a class name");
     if(klass=="Player")engineError(L,"The current thread cannot create 'Player' (lacking capability WritePlayer)");
-    if(offlineSettings::restricted(klass) || localEndpoints::unavailable(klass) || klass=="VirtualInput" || klass=="StandardPages" || klass=="Pages" || klass=="ChatWindowConfiguration" || klass=="InputObject" || klass=="AnimationTrack" || klass=="EditableMesh" || klass=="EditableImage" || klass=="Terrain" || klass=="PlayerGui" || klass=="PlayerScripts" || klass=="ConfigSnapshot")engineError(L,"Unable to create an Instance of type \"%s\"",klass.c_str());
+    const auto* type=catalog(classesDB,klass);
+    if(!type || type->notCreatable)
+        engineError(L,"Unable to create an Instance of type \"%s\"",klass.c_str());
     string args=quote(klass);
     if(parent) args+=", "+show(L,parent);
     const string name=makeObject(L,{},klass);

@@ -11,6 +11,19 @@ EXE = ROOT / ".build/native" / ("karity-logger.exe" if os.name == "nt" else "kar
 
 
 class LoggerTests(unittest.TestCase):
+    def test_instance_creation_catalog(self):
+        self.trace("""
+local parent=Instance.new("Folder")
+for _,class in ipairs({"qwzx123","BasePart","Players","ServiceProvider","part"}) do
+    local ok,err=pcall(Instance.new,class,parent)
+    assert(not ok and err=='Unable to create an Instance of type "'..class..'"',tostring(err))
+end
+assert(#parent:GetChildren()==0)
+assert(Instance.new("Part",parent):IsA("BasePart"))
+local ok,err=pcall(Instance.new,"Player")
+assert(not ok and err:find("WritePlayer",1,true))
+""")
+
     def test_client_registry(self):
         rows=self.trace((ROOT / "test_registry_test.luau").read_text(encoding="utf8"),"--client-startup")
         self.assertIn('print("registry ok")',rows)
