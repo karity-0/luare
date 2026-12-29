@@ -586,7 +586,14 @@ def make_app_server(app: IntegratedApplication, host: str = "127.0.0.1", port: i
         def send_json(self, status: int, value) -> None:
             self.send_bytes(status, json.dumps(value, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
+        def local_host(self):
+            local = f"{self.server.server_address[0]}:{self.server.server_address[1]}"
+            return self.headers.get_all("Host") == [local]
+
         def do_GET(self):
+            if not self.local_host():
+                self.send_json(403, {"error": "Expected a local request"})
+                return
             try:
                 if self.path in ("/", "/index.html"):
                     self.send_bytes(200, app.current_page().encode("utf-8"), "text/html; charset=utf-8")
@@ -608,7 +615,7 @@ def make_app_server(app: IntegratedApplication, host: str = "127.0.0.1", port: i
             # Reject browser requests from other origins before touching the target.
             origin = self.headers.get("Origin")
             local = f"{self.server.server_address[0]}:{self.server.server_address[1]}"
-            if (self.headers.get("Host") != local or (origin and origin != "http://" + local)
+            if (not self.local_host() or (origin and origin != "http://" + local)
                     or self.headers.get_content_type() != "application/json"):
                 self.send_json(403, {"error": "Expected a local JSON request"})
                 return
