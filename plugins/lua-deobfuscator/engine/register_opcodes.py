@@ -163,9 +163,9 @@ def _identify(shape):
         and shape.endswith("R[A]=_")
     ):
         return "PACK", 3
-    if shape == "".join(
-        f"_=_(R[{arg}])if_==nilthen_(str,0)endR[{arg}]=_" for arg in "ABC"
-    ):
+    if any(shape == "".join(
+        f"_=_(R[{arg}])if_==nilthen_({message},0)endR[{arg}]=_" for arg in "ABC"
+    ) for message in ("str", "_")):
         return "FORPREP", 3
     # Packed arrays carry a randomized length key.
     for key in ("N", "-N"):

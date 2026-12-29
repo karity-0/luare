@@ -13,6 +13,23 @@ def source(name):
 
 
 class CorpusTests(unittest.TestCase):
+    def test_medium_program(self):
+        raw = source("Medium")
+        out, details = transform(raw, {"decompile": True})
+        self.assertTrue(out == raw)
+        self.assertEqual(details["kind"], "unsupported")
+        self.assertIn("VM program", details["views"].keys())
+        program = json.loads(details["views"]["VM program"])
+        self.assertEqual(program["unresolved"], [6, 8, 9])
+        self.assertEqual(len(program["instructions"]), 41)
+        self.assertIn(["FORPREP", 1, 4, 5], program["instructions"])
+        self.assertIn(["RETURN1", 4], program["instructions"])
+        template = details["views"]["VM function"]
+        self.assertIn("for ", template)
+        self.assertIn("env[pool[6]]", template)
+        self.assertIn("pool[9]", template)
+        self.assertNotIn("while true", template)
+
     def test_unresolved_dispatch(self):
         for name in ("Medium", "Strong"):
             raw = source(name)
@@ -102,6 +119,14 @@ saved("effect",math.floor(returned),math.floor(result))"""
             ]
 
         expected = effects(source("original"))
+        # Supply the authored symbols explicitly to the partial view. This does
+        # not count as automatic recovery and must never replace the input.
+        _, medium = transform(source("Medium"), {"decompile": True})
+        view = medium["views"]["VM function"]
+        wrapped = ("local fn=(function()\n" + view + "\nend)()\n"
+                   'return fn(getfenv and getfenv() or _ENV, {[6]="result",[8]="print",[9]="total"})')
+        for binary in ("logger-linux", "logger53-linux"):
+            self.assertEqual(effects(wrapped,binary),expected)
         self.assertEqual(expected, ['print("total", 12)', 'print("effect", 12, 12)'])
         for name in PRESETS:
             with self.subTest(preset=name):

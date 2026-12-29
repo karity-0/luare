@@ -174,7 +174,18 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
         from vm_decompile import decompile
         ir = vm_frontends.to_ir_any(source, result)
         if ir is None:
-            details["notes"].append("No supported VM detected.")
+            from register_program import inspect_embedded
+            program = inspect_embedded(source)
+            if program:
+                details["views"]["VM dispatcher"] = json.dumps(program.pop("dispatcher"), indent=2)
+                details["views"]["VM program"] = json.dumps(program, ensure_ascii=False)
+                from register_lift import template
+                view = template(program)
+                if view:
+                    details["views"]["VM function"] = view
+                details["notes"].append("Embedded program only. Wrapper effects and dynamic fields unresolved.")
+            else:
+                details["notes"].append("No supported VM detected.")
         elif "dispatcher" in ir and "functions" not in ir:
             details["views"]["VM dispatcher"] = json.dumps(ir["dispatcher"], indent=2)
             from register_program import recover as recover_program

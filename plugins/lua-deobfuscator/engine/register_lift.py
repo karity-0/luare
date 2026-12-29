@@ -35,7 +35,8 @@ def lift(instructions, constants) -> str | None:
 
 
 class _Program:
-    def __init__(self, instructions, constants):
+    def __init__(self, instructions, constants, unresolved=()):
+        self.unresolved = set(unresolved)
         self.code = [None, *instructions]  # jump destinations use one-based PCs
         self.constants = constants
         self.names = set()
@@ -49,6 +50,11 @@ class _Program:
         return f"{self.prefix}{reg}"
 
     def global_name(self, key):
+        if self.unresolved:
+            if key in self.unresolved:
+                return f"env[pool[{key}]]"
+            _check(isinstance(self.constants[key], str))
+            return f"env[{_literal(self.constants[key])}]"
         name = self.constants[key]
         _check(isinstance(name, str) and re.fullmatch(r"[a-zA-Z_]\w*", name, re.ASCII))
         _check(name not in _RESERVED)
@@ -116,7 +122,7 @@ class _Program:
             _check(isinstance(op, str))
             if op == "LOADK":
                 a, b = args
-                assign(a, _literal(self.constants[b]))
+                assign(a, f"pool[{b}]" if b in self.unresolved else _literal(self.constants[b]))
             elif op == "NEWTABLE":
                 a, = args
                 assign(a, "{}")
@@ -154,7 +160,8 @@ class _Program:
                 a, b, registers, d = args
                 _check(d in (0,1) and len(registers) == int(op[-1]))
                 fn, *values = read(b, *registers)
-                _check(re.fullmatch(r"[a-zA-Z_]\w*", fn, re.ASCII))
+                _check(re.fullmatch(r"[a-zA-Z_]\w*", fn, re.ASCII) or
+                       (self.unresolved and fn.startswith("env[")))
                 call = f"{fn}({', '.join(values)})"
                 if d == 1:
                     # Assign first so Lua collapses multiple return values.
@@ -226,3 +233,14 @@ class _Program:
         flush()
         _check(depth > 0)
         return live
+
+
+def template(program):
+    """Expose a partial function with explicit inputs, never a runnable candidate."""
+    try:
+        body = _Program(program["instructions"], program["constants"], program["unresolved"]).render()
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+        return
+    lines = ["return function(env, pool)"]
+    lines.extend("    " + line for line in body.splitlines())
+    return "\n".join([*lines, "end", ""])

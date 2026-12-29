@@ -37,10 +37,13 @@ def scalar(ctx, node):
     return value
 
 
-def read_tables(ctx, shards, count, root):
+UNRESOLVED = object()
+
+
+def read_tables(ctx, shards, count, root=None):
     # Allocate only tables actually present in the AST. References are shallow,
     # including malformed cycles, and never recursively expanded.
-    if count > 65536 or root > count:
+    if count > 65536 or (root is not None and root > count):
         raise ValueError("invalid graph size")
     tables = {}
     for shard in items(shards):
@@ -51,12 +54,17 @@ def read_tables(ctx, shards, count, root):
             row = tables.setdefault(number, {})
             if number > count or key in row:
                 raise ValueError("invalid record")
-            v = scalar(ctx, value)
+            if root is None and value.type == "bracket_index_expression" and not flags:
+                v = UNRESOLVED
+            else:
+                v = scalar(ctx, value)
             if flags:
                 if len(flags) != 1 or scalar(ctx, flags[0]) != 1 or index(v) > count:
                     raise ValueError("invalid reference")
                 v = Reference(index(v))
             row[key] = v
+    if root is None:
+        return tables
     if set(tables[root]) != {1}:
         raise ValueError("invalid root")
     return tables, tables[root][1]
@@ -141,5 +149,51 @@ def recover(source):
         result = lift(instructions, pool)
         if result and not TSContext(result).root.has_error:
             return result
+    except (ValueError, TypeError, IndexError, KeyError, RecursionError, ArithmeticError):
+        return
+
+
+def embedded_graph(ctx):
+    # Only inspect literal arrays. The enclosing setup code remains untrusted.
+    found = None
+    for node in ctx.walk():
+        if node.type != "table_constructor" or not 3 <= node.named_child_count <= 5:
+            continue
+        field = node.named_children[0]
+        if not field.named_child_count or field.named_children[0].type != "table_constructor":
+            continue
+        group = field.named_children[0]
+        if not group.named_child_count or not group.named_children[0].named_child_count:
+            continue
+        if group.named_children[0].named_children[0].type != "table_constructor":
+            continue
+        if found is not None:
+            raise ValueError("ambiguous graph")
+        found = node
+    if found is None:
+        raise ValueError("no shards")
+    return read_tables(ctx, found, 65536)
+
+
+def inspect_embedded(source):
+    from core import Pipeline
+    from passes import NumberFoldPass
+    from register_opcodes import decode_handlers, layout
+    from vm_frontend_prometheus import dispatcher
+    if "while" not in source or len(source) > 2_000_000:
+        return
+    try:
+        tables = embedded_graph(TSContext(source))
+        folded = Pipeline([NumberFoldPass()]).run(source)
+        fields = layout(folded)
+        if not fields:
+            return
+        _, code, pool = fields
+        top, = [Reference(k) for k, t in tables.items() if code in t and pool in t]
+        instructions, constants = unpack(tables, top, fields, decode_handlers(folded))
+        unknown = sorted(k for k,v in constants.items() if v is UNRESOLVED)
+        return dict(dispatcher=dispatcher(folded), instructions=instructions,
+                    constants={k:v for k,v in constants.items() if v is not UNRESOLVED},
+                    unresolved=unknown)
     except (ValueError, TypeError, IndexError, KeyError, RecursionError, ArithmeticError):
         return
