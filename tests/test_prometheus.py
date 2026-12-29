@@ -13,6 +13,23 @@ def source(name):
 
 
 class CorpusTests(unittest.TestCase):
+    def test_strong_layout(self):
+        raw = source("Strong")
+        out, details = transform(raw, {"decompile": True})
+        self.assertTrue(out == raw)
+        self.assertIn("VM function", details["views"].keys())
+        self.assertEqual(
+            details["views"]["VM function"],
+            transform(source("Medium"), {"decompile": True})[1]["views"]["VM function"],
+        )
+        from flat_program import runtime
+
+        entries, lookup, roles, fields, code, pool = runtime(source("Strong"))
+        self.assertEqual(len(entries), 56)
+        self.assertEqual(fields, (1, 2, 4, 5, 3))
+        self.assertEqual((code, pool), (11508709, 6044269))
+        self.assertTrue(set("ABCD") <= set(roles.values()))
+
     def test_medium_program(self):
         raw = source("Medium")
         out, details = transform(raw, {"decompile": True})
@@ -51,11 +68,13 @@ class CorpusTests(unittest.TestCase):
         self.assertNotIn("while true", out)
         self.assertLess(len(out), len(raw) // 4)
         # Replacing a program literal must propagate through the actual lift.
-        updated, info = transform(raw.replace('"total"', '"changed"'), {"decompile": True})
+        updated, info = transform(
+            raw.replace('"total"', '"changed"'), {"decompile": True}
+        )
         self.assertTrue(info["decompiled"])
         self.assertIn("changed", updated)
         self.assertNotIn("total", updated)
-        for malformed in (raw.replace("B=B+1", "B=B-1"), 'print(42) ' + raw):
+        for malformed in (raw.replace("B=B+1", "B=B-1"), "print(42) " + raw):
             self.assertFalse(transform(malformed, {"decompile": True})[1]["decompiled"])
 
     def test_dispatcher(self):
@@ -68,6 +87,7 @@ class CorpusTests(unittest.TestCase):
         self.assertTrue(out == invalid)
         self.assertIn("VM dispatcher", d["views"])
         from vm_frontend_prometheus import dispatcher
+
         info = dispatcher(raw)
         self.assertGreater(len(info["opcodes"]), 30)
         self.assertIsNone(dispatcher("--[[" + raw + "]]"))
@@ -121,12 +141,15 @@ saved("effect",math.floor(returned),math.floor(result))"""
         expected = effects(source("original"))
         # Supply the authored symbols explicitly to the partial view. This does
         # not count as automatic recovery and must never replace the input.
-        _, medium = transform(source("Medium"), {"decompile": True})
-        view = medium["views"]["VM function"]
-        wrapped = ("local fn=(function()\n" + view + "\nend)()\n"
-                   'return fn(getfenv and getfenv() or _ENV, {[6]="result",[8]="print",[9]="total"})')
-        for binary in ("logger-linux", "logger53-linux"):
-            self.assertEqual(effects(wrapped,binary),expected)
+        for name in ("Medium", "Strong"):
+            _, details = transform(source(name), {"decompile": True})
+            view = details["views"]["VM function"]
+            wrapped = (
+                "local fn=(function()\n" + view + "\nend)()\n"
+                'return fn(getfenv and getfenv() or _ENV, {[6]="result",[8]="print",[9]="total"})'
+            )
+            for binary in ("logger-linux", "logger53-linux"):
+                self.assertEqual(effects(wrapped, binary), expected)
         self.assertEqual(expected, ['print("total", 12)', 'print("effect", 12, 12)'])
         for name in PRESETS:
             with self.subTest(preset=name):

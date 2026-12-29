@@ -19,7 +19,7 @@ def main():
         "beautify core passes passes.ordered_cff static_fragments static_structure "
         "static_pool static_dispatch dispatch_graph dispatch_calls dispatch_context "
         "integer_guards method_routes vm_frontends vm_decompile vm_lift "
-        "register_opcodes register_program register_lift "
+        "register_opcodes register_program register_lift flat_program flat_handlers "
         "vm_frontend_prometheus vm_frontend_ironbrew vm_frontend_moonsec vm_frontend_psu"
     ).split():
         importlib.import_module(module)

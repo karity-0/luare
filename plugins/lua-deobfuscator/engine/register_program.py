@@ -115,13 +115,13 @@ def literal_graph(ctx):
     loader, ret = ctx.root.named_children
     if loader.type != "function_declaration" or ret.type != "return_statement":
         raise ValueError("unknown wrapper")
-    exprs, = ret.named_children
-    outer, = exprs.named_children
+    (exprs,) = ret.named_children
+    (outer,) = exprs.named_children
     if outer.type != "function_call":
         raise ValueError("missing wrapper call")
     wrapper, arguments = outer.named_children
     while wrapper.type == "parenthesized_expression":
-        wrapper, = wrapper.named_children
+        (wrapper,) = wrapper.named_children
     if wrapper.type != "function_definition":
         raise ValueError("missing interpreter")
     call, rest = arguments.named_children
@@ -131,12 +131,13 @@ def literal_graph(ctx):
     if ctx.text(name) != ctx.text(loader.named_children[0]):
         raise ValueError("unknown builder")
     shards, count, root = arguments.named_children
-    return read_tables(ctx, shards, index(scalar(ctx,count)), index(scalar(ctx,root)))
+    return read_tables(ctx, shards, index(scalar(ctx, count)), index(scalar(ctx, root)))
 
 
 def recover(source):
     from register_opcodes import decode_handlers, layout
     from register_lift import lift
+
     try:
         ctx = TSContext(source)
         if ctx.root.has_error:
@@ -149,7 +150,14 @@ def recover(source):
         result = lift(instructions, pool)
         if result and not TSContext(result).root.has_error:
             return result
-    except (ValueError, TypeError, IndexError, KeyError, RecursionError, ArithmeticError):
+    except (
+        ValueError,
+        TypeError,
+        IndexError,
+        KeyError,
+        RecursionError,
+        ArithmeticError,
+    ):
         return
 
 
@@ -160,7 +168,10 @@ def embedded_graph(ctx):
         if node.type != "table_constructor" or not 3 <= node.named_child_count <= 5:
             continue
         field = node.named_children[0]
-        if not field.named_child_count or field.named_children[0].type != "table_constructor":
+        if (
+            not field.named_child_count
+            or field.named_children[0].type != "table_constructor"
+        ):
             continue
         group = field.named_children[0]
         if not group.named_child_count or not group.named_children[0].named_child_count:
@@ -176,24 +187,53 @@ def embedded_graph(ctx):
 
 
 def inspect_embedded(source):
-    from core import Pipeline
-    from passes import NumberFoldPass
     from register_opcodes import decode_handlers, layout
     from vm_frontend_prometheus import dispatcher
+
     if "while" not in source or len(source) > 2_000_000:
         return
     try:
-        tables = embedded_graph(TSContext(source))
-        folded = Pipeline([NumberFoldPass()]).run(source)
+        from flat_program import normalize, inspect_runtime
+
+        folded = normalize(source)
+        ctx = TSContext(folded)
+        tables = embedded_graph(ctx)
         fields = layout(folded)
-        if not fields:
-            return
+        if fields:
+            metadata = dispatcher(folded)
+            handlers = decode_handlers(folded)
+        else:
+            from flat_handlers import classify
+
+            entries, lookup, roles, positions, code, pool = inspect_runtime(ctx)
+            if not 4 <= len(entries) <= 256:
+                return
+            fields = positions, code, pool
+            handlers = {}
+            for key, block in entries.items():
+                match = classify(block, lookup, roles)
+                if match:
+                    op, args = match
+                    handlers[key] = op, tuple(
+                        positions[1 + "ABCD".index(a)] for a in args
+                    )
+            metadata = dict(flattened=True, opcodes=sorted(entries), fields=positions)
         _, code, pool = fields
-        top, = [Reference(k) for k, t in tables.items() if code in t and pool in t]
-        instructions, constants = unpack(tables, top, fields, decode_handlers(folded))
-        unknown = sorted(k for k,v in constants.items() if v is UNRESOLVED)
-        return dict(dispatcher=dispatcher(folded), instructions=instructions,
-                    constants={k:v for k,v in constants.items() if v is not UNRESOLVED},
-                    unresolved=unknown)
-    except (ValueError, TypeError, IndexError, KeyError, RecursionError, ArithmeticError):
+        (top,) = [Reference(k) for k, t in tables.items() if code in t and pool in t]
+        instructions, constants = unpack(tables, top, fields, handlers)
+        unknown = sorted(k for k, v in constants.items() if v is UNRESOLVED)
+        return dict(
+            dispatcher=metadata,
+            instructions=instructions,
+            constants={k: v for k, v in constants.items() if v is not UNRESOLVED},
+            unresolved=unknown,
+        )
+    except (
+        ValueError,
+        TypeError,
+        IndexError,
+        KeyError,
+        RecursionError,
+        ArithmeticError,
+    ):
         return
