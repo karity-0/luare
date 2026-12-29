@@ -24,6 +24,19 @@ def job_result(app):
 
 
 class PluginCases(TestCase):
+    def test_no_recovery_status(self):
+        src="local value=first();print(value)"
+        _,formatted=transform(src,{})
+        self.assertEqual(formatted["kind"],"formatted only")
+        self.assertEqual(formatted["passes"],[])
+        out,unsupported=transform(src,{"decompile":True})
+        self.assertEqual(unsupported["kind"],"unsupported")
+        self.assertEqual(out,src)
+        self.assertFalse(unsupported["decompiled"])
+        out,folded=transform("return 4+5",{})
+        self.assertEqual(folded["kind"],"transformed")
+        self.assertIn("9",out)
+
     def test_comment_before_payload(self):
         rows=normalize_source('--[=[ header ]=] print("--[[") -- ok')
         self.assertEqual(rows[0].text,'print("--[[")')

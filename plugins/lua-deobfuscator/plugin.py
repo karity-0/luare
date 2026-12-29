@@ -28,7 +28,7 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
     from time import perf_counter
 
     started = perf_counter()
-    details = {"engine":"bundled", "passes":[], "decompiled":False, "kind":"transformed",
+    details = {"engine":"bundled", "passes":[], "decompiled":False, "kind":"formatted only",
                "notes":[], "views":{}, "metrics":[]}
 
     def finish(text):
@@ -114,7 +114,10 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
         details["metrics"]=pipeline.metrics
         if not parse(candidate).root.has_error:
             result=candidate
-            details["passes"].extend(item.name for item in selected)
+            applied=list(dict.fromkeys(item["pass"] for item in pipeline.metrics))
+            details["passes"].extend(applied)
+            if applied and details["kind"]=="formatted only":
+                details["kind"]="transformed"
         else:
             details["notes"].append("Discarded invalid transformation.")
     result = beautify(result)
@@ -184,6 +187,13 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
                 details["kind"]="VM candidate"
                 result=candidate
                 details["decompiled"]=True
+        if not details["decompiled"] and "unflatten-cff" not in details["passes"]:
+            # Keep auxiliary views tied to the text they were computed from.
+            if result!=source:
+                details["views"]["Static source"]=result
+            details["kind"]="unsupported"
+            details["notes"].append("No complete recovery. Original source retained.")
+            result=source
     return finish(result)
 
 

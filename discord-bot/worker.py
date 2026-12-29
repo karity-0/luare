@@ -87,6 +87,12 @@ def deobfuscate(source, suffix, options, full):
         files["analysis.json"] = json.dumps(details, ensure_ascii=False, indent=2)
     if details["kind"] in {"unparsed", "fragments only"}:
         summary = "전체 구문을 해석하지 못했습니다."
+    elif details["kind"] == "unsupported":
+        summary = "unsupported · 복원하지 못해 원본을 유지했습니다."
+    elif details["kind"] == "formatted only":
+        summary = "formatted only · 서식만 정리했습니다."
+        if result.rstrip("\r\n") != source.rstrip("\r\n"):
+            files["formatted" + suffix] = result
     elif result.rstrip("\r\n") != source.rstrip("\r\n") and result.strip():
         files["candidate" + suffix] = result
         summary = "복원 후보 · 실행 전 원본과 비교하세요."

@@ -31,6 +31,12 @@ class WorkerTests(unittest.TestCase):
             self.assertIn(b"source.lua", archive.read("flow.html"))
             self.assertNotIn(b"../../test", archive.read("flow.html"))
 
+    def test_no_recovery_status(self):
+        for options,status in [({}, "formatted only"), ({"decompile":True}, "unsupported")]:
+            result=run_job("deobfuscate","s.lua",b"local value=first();print(value)",MIB,options=options)
+            self.assertIn(status,result.summary)
+            self.assertNotIn("candidate.lua",result.files)
+
     def test_deobfuscate(self):
         result = run_job("deobfuscate", "s.lua", b"return 2 + 4", MIB)
         self.assertIn(b"return 6", result.files["candidate.lua"])

@@ -45,7 +45,7 @@ function showPluginOutput(job) {
   title.textContent=[d.family,d.kind,d.elapsed_ms!=null?d.elapsed_ms+' ms':''].filter(Boolean).join(' · ');
   title.className='result-title';
   tools.append(title);
-  const source=['fragments only','unparsed','structure only'].includes(d.kind)?'Original':'Result';
+  const source=['fragments only','unparsed','structure only','unsupported'].includes(d.kind)?'Original':'Result';
   const views=new Map([[source,job.result],...Object.entries(d.views||{})]);
   if (d.metrics?.length) views.set('Passes',d.metrics.map(row=>'#'+row.iteration+'   '+row.pass+'   '+row.proposed+' proposed   Δ '+row.delta+' chars').join('\n'));
   const selector=document.createElement('select');
@@ -568,7 +568,7 @@ function showPluginOutput(job) {
       }
     }
     output.scrollTop=0;output.scrollLeft=0;cursor=0;
-    patch.disabled=selector.value!==source || ['unparsed','structure only','fragments only'].includes(d.kind);
+    patch.disabled=selector.value!==source || ['unparsed','structure only','fragments only','unsupported'].includes(d.kind);
   }
   selector.onchange=methods.onchange=display;
   display();
