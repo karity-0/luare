@@ -1622,7 +1622,7 @@ def render_html(
     live_debug_json = "true" if live_debug else "false"
     app_mode_json = "true" if app_mode else "false"
     project_json = script_json({**project_data, "analysis":{"cfg":pack_cfg(raw_cfg)}} if project_data else None)
-    page = (asset("flow.html").replace("@STYLE@", asset("flow.css"))
+    page = (asset("flow.html").replace("@STYLE@", asset("palette.css") + asset("flow.css"))
             .replace("@SCRIPT@", asset("flow.js")))
     # One pass prevents tokens in filenames and guest text from expanding as markup.
     fields = {

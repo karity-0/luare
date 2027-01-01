@@ -24,6 +24,19 @@ def job_result(app):
 
 
 class PluginCases(TestCase):
+    def test_large_isolated_outline_keeps_source(self):
+        from plugin import analyze_source, locate_engine
+        self.enterContext(patch.object(sys, "path", [str(locate_engine()), *sys.path]))
+        from ts_utils import analysis_scope
+        src = "local function price(n) return n+2 end\n" + "price(1)\n"*42000
+        with analysis_scope():
+            out, info = analyze_source(src, {"structures": False, "decompile": True}, bounded=True)
+        self.assertEqual(src, out)
+        self.assertEqual(info["kind"], "structure only")
+        self.assertFalse(info["decompiled"])
+        self.assertIn("function_call  42000", info["views"]["Source outline"])
+        self.assertIn("return n+2", info["views"]["Function excerpts"])
+
     def test_no_recovery_status(self):
         src="local value=first();print(value)"
         _,formatted=transform(src,{})

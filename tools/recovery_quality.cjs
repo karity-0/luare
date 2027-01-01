@@ -1,9 +1,12 @@
 // Project the exact same recordings through each checkout. Never run Luau here.
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const [root,dir,version]=process.argv.slice(2);
-const js=['trace_ir','vm_flow','execution','analysis','control']
+const js=['trace_ir',...(version==='after'?['lua53_ir']:[]),'vm_flow','execution','analysis','control']
   .map(f=>fs.readFileSync(path.join(root,'ui',f+'.js'),'utf8')).join('\n');
-const api=vm.runInNewContext(js+'\n;({Analysis,executionBlocks,renderVMFlow,projectVM,readableTrace,liftTraceIR,renderTraceIR,decompileTrace})');
+const api=vm.runInNewContext(js+`
+;({Analysis,executionBlocks,renderVMFlow,projectVM,readableTrace,liftTraceIR,renderTraceIR,decompileTrace,
+  recoverProgram:typeof recoverProgram==='function'?recoverProgram:null,
+  openTraceIndex:typeof openTraceIndex==='function'?openTraceIndex:null})`);
 const read=file=>JSON.parse(fs.readFileSync(path.join(dir,file+'.json'),'utf8'));
 const ctx=read(version+'-context'),out={};
 const show=blocks=>blocks?.map(b=>b.text).join('\n')||'';
@@ -30,6 +33,15 @@ for(const [key,rows] of Object.entries(read('rows'))){
       x.merge===undefined&&x.origin!=='parameter').length,merges:g?.merges?.length||0,
     checks:r.checks?.checked,vm:!!flow,returnPaths:g?.slices?.filter(x=>g.nodes[x.sink].op==='RETURN'&&
       x.roots.length&&!x.gaps.length&&!x.truncated).length||0};
+  // Exercise the whole-program path even where the normal renderer
+  // succeeds first. Keep its replay separate from the existing score.
+  const tail=rows.at(-1);
+  if(version==='after'&&tail.event==='return'){
+    const index=tail.ir_index?api.openTraceIndex(tail.ir_index):null;
+    const candidate=api.recoverProgram(tail.static_ir,index,rows[0].optimization);
+    entry.program={code:candidate.text,partial:false};
+    entry.replay={code:candidate.replay||'',partial:false};
+  }
   if(key.startsWith('general/')){
     entry.observed={code:show(api.decompileTrace(rows)?.blocks)};
     entry.static={code:''};

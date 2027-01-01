@@ -111,6 +111,8 @@ def deobfuscate(source, suffix, options, full):
         files["analysis.json"] = json.dumps(details, ensure_ascii=False, indent=2)
     if details["kind"] in {"unparsed", "fragments only"}:
         summary = "전체 구문을 해석하지 못했습니다."
+    elif details["kind"] == "structure only":
+        summary = "structure only · 대형 입력의 구문 구조를 분석하고 원본을 유지했습니다."
     elif details["kind"] == "unsupported":
         summary = "unsupported · 복원하지 못해 원본을 유지했습니다."
     elif details["kind"] == "formatted only":
@@ -169,8 +171,7 @@ def clean_rows(events):
     rows = []
     for event in events:
         kind, code = event["event"], event["code"]
-        if kind == "start" or (kind == "return" and code == "-- finished"):
-            continue
+        hidden = kind == "start" or (kind == "return" and code == "-- finished")
         if kind == "limit" and not events[0].get("compact"):
             retry = events[0].get("compact_retry", {})
             if retry.get("status") == "interrupted":
@@ -183,12 +184,16 @@ def clean_rows(events):
             code = "\n".join(line if line.startswith("--") else "-- " + line for line in code.splitlines())
         show = kind not in DETAIL_EVENTS and not (kind == "source_load" and event.get("compiled") is True) and not (
             kind == "read" and event.get("cached_value") is True and code.startswith("do local _ = "))
-        row = {k: event[k] for k in ("event", "thread", "stack_id", "line", "external",
+        row = {k: event[k] for k in ("event", "seq", "thread", "stack_id", "line", "external",
+               "frames", "frame_calls", "recent_branch", "callback_id", "connection", "params", "vararg", "clipped",
+               "failed_call", "failed_operation", "call_proto", "call_pc", "argument_count", "error_host", "protected_by",
+               "nil_origins", "error_step",
+               "trace_ir", "static_ir", "task_thread",
                "stack_omitted", "timed_out", "action") if k in event}
         if kind=="ui_choices" and "ui_paths" in event:
             row["ui_paths"]=event["ui_paths"]
             row["ui_skipped"]=event.get("ui_skipped",0)
-        rows.append(dict(row, show=show, code=code))
+        rows.append(dict(row, show=show and not hidden, code=code))
     if events[-1]["event"] not in {"return", "suspended", "limit", "error"}:
         rows.append(dict(event="incomplete", show=True, code="-- incomplete trace"))
     return [r for r in rows if r["event"]!="ui_choices"] + [r for r in rows if r["event"]=="ui_choices"]
@@ -311,7 +316,7 @@ def trace(data, runtime, *, full=False, renderer=None, mode="clean"):
     import luau_backend
 
     try:
-        result = luau_backend.collect_isolated(data, runtime, clean=mode == "clean" and runtime == "isolated-luau")
+        result = luau_backend.collect_isolated(data, runtime, clean=not renderer and mode == "clean" and runtime == "isolated-luau")
     except (OSError, ValueError, RuntimeError):
         raise AnalysisError("격리 로거에 연결하지 못했습니다. Linux 워커와 WSL 설정을 확인하세요.")
     events = result["events"]

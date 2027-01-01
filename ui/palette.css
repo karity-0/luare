@@ -1,0 +1,10 @@
+:root{
+  color-scheme:dark;
+  --bg:#14132b;--surface:#1c1b3a;--surface-2:#23224a;--surface-3:#2a2954;
+  --line:#34325f;--line-soft:#292751;--border:#47447c;--grid:#37356a;
+  --text:#ecebfa;--subtle:#c8c6ea;--muted:#a3a1c7;
+  --accent:#a5adff;--seen:#7ae2c2;--run:#ffc16b;
+  --purple:#c9a8ff;--blue:#8fc7ff;--red:#ff9a9a;
+  --ui:"Segoe UI Variable Text","Segoe UI",sans-serif;
+  --mono:"Cascadia Code","Cascadia Mono",Consolas,monospace;
+}

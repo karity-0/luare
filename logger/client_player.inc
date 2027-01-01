@@ -15,7 +15,7 @@ bool handles(string_view c,string_view k){
         if(k==key)return true;
     return false;
 }
-void init(lua_State* L,Object* o){
+void init(lua_State* L,Object* o,int peer){
     auto put=[&](const char* k){property(L,o,k,-1);lua_pop(L,1);};
     auto num=[&](const char* k,double x){lua_pushnumber(L,x);put(k);};
     auto flag=[&](const char* k,bool x){lua_pushboolean(L,x);put(k);};
@@ -28,10 +28,13 @@ void init(lua_State* L,Object* o){
     lua_pushliteral(L,"en-us");put("LocaleId");
     lua_pushliteral(L,"");put("PartyId");
     auto& s=session(L);
-    s.tree.at(o->id).name=s.profile.playerName;
-    lua_pushstring(L,s.profile.playerName.c_str());put("Name");
-    lua_pushstring(L,s.profile.playerName.c_str());put("DisplayName");
-    num("UserId",double(s.profile.userId));num("userId",double(s.profile.userId));
+    string name=peer?"Peer"+std::to_string(peer):s.profile.playerName;
+    if(peer && name==s.profile.playerName)name+="_";
+    double uid=peer?-double(peer):double(s.profile.userId);
+    s.tree.at(o->id).name=name;
+    lua_pushstring(L,name.c_str());put("Name");
+    lua_pushstring(L,name.c_str());put("DisplayName");
+    num("UserId",uid);num("userId",uid);
     num("AccountAge",0);num("FollowUserId",0);
     flag("Neutral",true);flag("DataReady",false);
     flag("AutoJumpEnabled",true);flag("DevEnableMouseLock",true);

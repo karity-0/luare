@@ -96,9 +96,364 @@ const Overview=(()=>{
       show(0);
     };
   }
+  function showFailure(r,expand=false){
+    const d=r.diagnosis;
+    if(!d)return;
+    const box=make('section','');box.className='failure-info';
+    make('strong',d.title,box).className='recovery-title';
+    make('pre',[d.message,...d.summary].join('\n'),box);
+    if(d.lines.length){
+      const details=make('details','',box);
+      make('summary','Trace backwards · '+d.lines.length+' operations · '+d.evidence,details);
+      details.open=expand;
+      make('div','Numbers after # refer to earlier operations. T denotes a table, r a register.',details);
+      if(d.uncertain)make('div','Possible writes share the same table slot and value. Intervening changes cannot be ruled out.',details);
+      make('pre',d.lines.join('\n'),details);
+    }else if(d.replay)make('div','No verified operand path · '+d.replay,box);
+  }
+  const countLabel=(n,label)=>n+' '+label+(n===1?'':'s');
   function recoveryView(r){
+    showFailure(r);
     const rows=r.render?.blocks||[],graph=r.definitions;
-    const countLabel=(n,label)=>n+' '+label+(n===1?'':'s');
+    const candidate=r.program||r.staticProgram;
+    const loadedLabel=r.runtime==='lua53'?'Loaded Lua 5.3 chunk':'Loaded Luau chunk';
+    function drawCandidate(candidate,box,loaded=false){
+      const {text,functions,sites,loops,inlined,guards}=candidate;
+      const diagnostic=candidate===r.localLimitProgram;
+      const moduleResult=candidate===r.returnedTable;
+      const title=moduleResult?'Recovered table · before failed call':diagnostic?'Lua 5.3 · diagnostic copy only':
+        candidate.sourceBytes!=null?loadedLabel+' · captured source':
+        loaded?'Loaded Luau chunk · static candidate':
+        r.staticProgram?(candidate.runtime==='lua53'?'Lua 5.3 · static candidate':'Interrupted run · static Luau candidate'):
+        (candidate.prior?'Separate worker · whole input candidate':'Whole input · Luau candidate');
+      make('strong',(r.staticProgram&&candidate.prior?'Separate worker · ':'')+title,box).className='recovery-title';
+      if(moduleResult)make('div','The last call failed on a plain table. This separate copy returns the table instead. '+
+        candidate.tableEntries+(candidate.tableEntries===1?' entry':' entries')+' · '+countLabel(candidate.methods,'function')+
+        ' · no method selected. The whole input above keeps the failed call.',box).className='recovery-caption';
+      else if(diagnostic&&candidate.scopeGroups)make('div',candidate.bindings+' original local declarations retained in '+
+        candidate.scopeGroups+' scopes. Only live values cross the boundaries. This separate copy was compiled without execution. '+
+        'Local visibility and object lifetimes can change.',box).className='recovery-caption';
+      else if(diagnostic)make('div','The original exceeded the local variable limit. A separate copy compiled with '+
+        candidate.bindings+' local bindings mapped to '+countLabel(candidate.slots,'slot')+'. This copy was never run. '+
+        'Local names and object lifetimes can change.',box).className='recovery-caption';
+      else if(candidate.runtime==='lua53')make('div',candidate.compilerReplay?
+        'The worker reports identical compiled functions and debug data. Use the same Lua 5.3 build and dump width for replay.':
+        'Recompilation can change function bytes and debug information.',box).className='recovery-caption';
+      if(diagnostic&&candidate.commentOnlyBranches)
+        make('div',candidate.commentOnlyBranches+
+          (candidate.commentOnlyBranches===1?' conditional branch contains':' conditional branches contain')+
+          ' only comments. The input provides no statements for those paths.',box).className='recovery-caption';
+      if(diagnostic&&candidate.trailingErrorLine)
+        make('div','A block ends with a call named error on input line '+candidate.trailingErrorLine+
+          '. Its message is in the input. Execution of that line is unverified.',box).className='recovery-caption';
+      if(diagnostic&&candidate.compilerReplay)
+        make('div','The worker recompiled the replay and verified the compiled functions and debug information against the diagnostic copy.',box).className='recovery-caption';
+      if(candidate.sourceBytes!=null)
+        make('div',(functions==null?'':countLabel(functions,'function')+' · ')+countLabel(candidate.sourceBytes,'byte')+' passed to loadstring',box).className='recovery-caption';
+      else if(!moduleResult)make('div',countLabel(functions,'function')+' · '+countLabel(sites,'instruction')+
+        ' · '+countLabel(loops,'loop')+' · '+countLabel(inlined,'inlined expression')+
+        (guards?' · '+countLabel(guards,'remaining jump'):'')+
+        (candidate.named?' · '+countLabel(candidate.named,'recorded name')+' with synthetic fallbacks':' · synthetic names')+
+        ' · includes static paths · behavior unverified',box).className='recovery-caption';
+      if(candidate.stats){
+        const s=candidate.stats;
+        make('div',s.constants+' constant expressions · '+s.copies+' forwarded operands · '+
+          s.dead+' discarded assignments · '+s.names+' inferred names · '+s.calls+' statically linked calls'+
+          (s.bounded?' · analysis budget reached':''),box).className='recovery-caption';
+        make('div',s.returnLinks+' call sites with result origins in preview · '+s.iterators+' scoped iterators · '+
+          s.forwarded+' single-use expressions · '+s.listValues+' list elements · '+
+          s.fieldReads+' linked field reads',box).className='recovery-caption';
+        if(!loaded&&candidate.runtimeCalls?.length+candidate.runtimeLinks?.length>0){
+          const group=make('details','',box);
+          make('summary','Matched to bytecode · '+candidate.runtimeCalls.length+' call examples · '+
+            candidate.runtimeLinks.length+' matching reads',group);
+          make('div','Observed in this run. Calls show up to six values per tuple. Matching reads may have intervening writes.',group);
+          for(const c of candidate.runtimeCalls.slice(0,32))
+            make('div','fn'+c.proto+' @'+c.pc+' → fn'+c.target+'('+c.args.join(', ')+(c.argc>6?', …':'')+
+              ') → ('+c.results.join(', ')+(c.retc>6?', …':'')+') ×'+c.hits,group);
+          for(const x of candidate.runtimeLinks.slice(0,32))
+            make('div','fn'+x.source.proto+' @'+x.source.pc+' → fn'+x.proto+' @'+x.pc+' · '+
+              (x.kind==='U'?'upvalue#'+x.id:'table#'+x.id+'['+x.key+']')+' = '+x.after,group);
+        }
+        if(!loaded&&(r.operands?.keys.length||r.operands?.returns.length)){
+          const group=make('details','',box);
+          make('summary','Primary trace · '+r.operands.keys.length+' table site/key pairs · '+
+            r.operands.returns.length+' scalar returns',group);
+          make('div','Sampled operations only. '+r.operands.linked+' key uses linked to earlier results.',group);
+          for(const x of r.operands.returns.slice(0,32))
+            make('div','ƒ'+x.proto+' RETURN '+x.pc+' · step '+x.tick+' · '+x.values.join(', '),group);
+          for(const x of r.operands.keys.slice(0,128))
+            make('div','ƒ'+x.proto+' PC '+x.pc+' · '+x.kind+' ['+x.key+'] × '+x.hits,group);
+        }
+        if(candidate.evidence?.length){
+          const group=make('details','',box);
+          make('summary','Return values on a single recorded path · '+candidate.evidence.length,group);
+          make('div',(candidate.prior?'Separate archive. ':'')+
+            'Inferred from instruction visits in this run. Other runs can return different values.',group);
+          for(const x of candidate.evidence.slice(0,128))
+            make('div','ƒ'+x.proto+' PC '+x.pc+' → ƒ'+x.callee+' RETURN '+x.ret+' · '+
+              x.values.join(', ')+(x.discarded?' · discarded by caller':''),group);
+        }
+        if(candidate.summaries?.length){
+          const group=make('details','',box);
+          make('summary','Static results on normal return · '+s.resolvedCalls+' of '+s.calls+
+            ' direct sites · '+s.coveredCalls+' of those sites executed',group);
+          make('div','Static results do not establish that the call returned at runtime.',group);
+          make('div',s.typedArgs+' of '+s.argSlots+' supplied argument slots typed · '+
+            s.privateCalls+' private call contexts',group);
+          if(s.openSites)make('div','Open arguments · '+s.openLinked+'/'+s.openSites+
+            ' producers linked · '+s.prefixArgs+' fixed arguments · '+s.openClosed+' exact argument counts · '+
+            s.openAlternatives+' with count alternatives · '+s.openObservedOnly+' more observed at runtime',group);
+          if(s.loopExits||s.loopBlocks||s.updatedFields)make('div',s.loopBlocks+' local loops tracked · '+
+            s.loopExits+' numeric loop exits in calls · '+s.loopFields+' known field values at exit · '+
+            s.updatedFields+' caller fields updated on return',group);
+          if(s.mergedCalls)make('div','Branches merged at '+s.mergedCalls+
+            ' sites · '+s.conditionalCalls+' conditional return expressions',group);
+          if(s.tableResults||s.inspectedTables||s.tableCalls)make('div',s.tableResults+
+            ' table result slots · '+s.tableCalls+' calls with tracked table inputs completed · '+
+            s.argumentReads+' reads linked to caller writes · '+s.crossReads+' reads linked to callee writes',group);
+          const reasons=Object.entries(s.blockers).sort((a,b)=>b[1]-a[1]);
+          if(reasons.length)make('div','Unresolved or unused · '+reasons.map(([k,n])=>k+' '+n).join(' · '),group);
+          const sorted=candidate.summaries.slice().sort((a,b)=>b.calls-a.calls||a.callee-b.callee);
+          make('pre',sorted.map(x=>'ƒ'+x.callee+'('+(x.types||[]).map(t=>t.join(' | ')).join(', ')+')  '+x.resolved+'/'+x.calls+
+            ' sites resolved · '+countLabel(x.values,'known value')).join('\n'),group);
+        }
+        if(candidate.certified?.length){
+          const group=make('details','',box);
+          make('summary','Fixed callback targets · '+s.certified+' sites · '+s.certifiedHits+' with execution hits',group);
+          make('div','The receiving closure has one call site and cannot escape before that call. A fixed target does not imply execution.',group);
+          for(const x of candidate.certified.slice(0,128)){
+            const from=x.via;
+            make('div','ƒ'+x.proto+' PC '+x.pc+' → ƒ'+x.callee+' · arg'+(from.arg+1)+
+              ' of ƒ'+from.callee+' supplied at ƒ'+from.proto+' PC '+from.pc+
+              (x.executed?' · site executed':''),group);
+          }
+        }
+        if(s.dynamicIndices||s.contextKeys){
+          const group=make('details','',box);
+          make('summary','Register keys · '+s.knownIndices+'/'+s.dynamicIndices+' known · '+
+            s.contextIndexReads+' reads linked to writes inside calls',group);
+          for(const x of (candidate.indices||[]).slice(0,64))
+            make('div','ƒ'+x.proto+' PC '+x.pc+' → ƒ'+x.owner+' PC '+x.at+' · '+
+              x.op+' ['+x.key+']'+(x.write!=null?' from write PC '+x.write:''),group);
+          if(s.loopKeys){
+            make('h3','Keys in completed numeric loops · '+s.loopKeys,group);
+            for(const x of candidate.loopKeys.slice(0,64))
+              make('div','ƒ'+x.proto+' PC '+x.pc+' · '+x.keys.join(', ')+(x.count>x.keys.length?' …':''),group);
+          }
+          if(s.indexExpressions){
+            make('h3','Unresolved key expressions · '+s.indexExpressions,group);
+            make('div','ƒ and @ identify the function and instruction that produced an operand.',group);
+            for(const x of (candidate.keyExpressions||[]).slice(0,64))
+              make('div','ƒ'+x.proto+' PC '+x.pc+' · '+x.op+' ['+x.expression+']',group);
+          }
+        }
+        if(candidate.dispatch?.length){
+          const group=make('details','',box);
+          make('summary','Indirect calls · '+s.linkedIndirect+' additional sites with target evidence',group);
+          make('div',s.callbackSites+' via argument bindings · '+s.observedIndirect+' observed · '+
+            s.polymorphic+' observed with multiple targets',group);
+          make('div','Candidates depend on the caller. Observations cover this execution only.',group);
+          const names=ids=>ids.map(id=>'ƒ'+id).join(', ');
+          const rank=x=>Number(x.observed.length>1)*4+Number(!!x.bindings.length)*2+Number(!!x.observed.length);
+          for(const x of candidate.dispatch.slice().sort((a,b)=>rank(b)-rank(a)).slice(0,64)){
+            const at='ƒ'+x.proto+' PC '+x.pc;
+            make('div',at+(x.candidates.length?' · candidates '+names(x.candidates):'')+
+              (x.observed.length?' · observed '+names(x.observed):''),group);
+            for(const b of (x.contexts?.length?x.contexts:x.bindings).slice(0,8))
+              make('div','ƒ'+b.proto+' PC '+b.pc+' passed ƒ'+b.id+' to ƒ'+b.callee+' as arg'+(b.arg+1),group);
+          }
+        }
+        if(candidate.writes?.length){
+          const group=make('details','',box);
+          make('summary','Callee writes · '+s.usedUpdates+' of '+s.updatedFields+' linked to later reads · '+
+            s.returnedUpdates+' carried by returned tables',group);
+          const sorted=candidate.writes.slice().sort((a,b)=>b.uses.length-a.uses.length);
+          for(const x of sorted.slice(0,64)){
+            const status=x.forwarded?' · table returned at PC '+x.forwarded.pc+' in slot '+x.forwarded.slot:
+              x.uses.length?'':x.retained===false?' · no tracked alias after return':' · no later read proven';
+            make('div','ƒ'+x.proto+' PC '+x.pc+' called ƒ'+x.writer+' · write PC '+x.write+
+              ' ['+x.key+']'+status,group);
+            for(const u of x.uses)
+              make('div','Read in ƒ'+u.reader+' PC '+u.pc+
+                (u.via?' via ƒ'+u.via.proto+' PC '+u.via.pc:''),group);
+          }
+        }
+        if(candidate.fields?.length||candidate.hints?.length){
+          const links=make('details','',box);
+          make('summary','Table field origins (up to 64)',links);
+          for(const field of candidate.fields.slice(0,64)){
+            make('div','ƒ'+field.proto+' ['+field.key+'] · '+
+              (field.write==null?'merged writes':(field.writer!=null?'ƒ'+field.writer+' ':'')+
+              'write PC '+field.write)+' → read PC '+field.read,links);
+          }
+          for(const field of candidate.hints.slice(0,64))
+            make('div','Possible write only · ƒ'+field.proto+' ['+field.key+'] PC '+
+              field.write+' → PC '+field.read+' · intervening changes unknown',links);
+        }
+        showArms(candidate.paths,box);
+        if(candidate.calls?.length){
+          const links=make('details','',box);
+          make('summary','Static call sites and possible returns (up to 64)',links);
+          const arg=x=>x?.callee!=null?'function ƒ'+x.callee:x?.choices?'functions '+x.choices.join(' / '):
+            x?.parameter!=null?'ƒ'+x.proto+' arg'+(x.parameter+1):x?.pc!=null?'ƒ'+x.proto+' PC '+x.pc:
+            x?.bytes!=null?'string ('+x.bytes+' bytes)':x?.constant===null?'nil':x?.constant!=null?String(x.constant):'?';
+          const rank=c=>Number(!!c.observed?.length)*32+Number(!!c.loops?.length)*16+
+            Number(!!c.counts?.length)*8+Number(!!c.formula)*4+Number(!!c.effects?.length)*2+Number(c.producer!=null);
+          for(const c of candidate.calls.slice().sort((a,b)=>rank(b)-rank(a)).slice(0,64)){
+            const detail=c.origins?.length||c.effects?.length||c.loops?.length;
+            const row=make(detail?'details':'div','',links);
+            const args=c.args.map((x,j)=>arg(x)+(c.types?.[j]&&c.types[j]!=='unknown'?' ('+c.types[j]+')':''));
+            if(c.more)args.push('…');
+            if(c.open)args.push('...');
+            make(detail?'summary':'span','ƒ'+c.proto+' PC '+c.pc+' → ƒ'+c.callee+'('+
+              args.join(', ')+')'+(c.producer!=null?' · tail from PC '+c.producer:'')+' · returns at '+
+              c.returns.map(x=>'PC '+x.pc).join(', ')+
+              (c.counts?.length?' · possible argument counts '+c.counts.join(' / '):'')+
+              (c.observed?.length?' · observed argument counts '+c.observed.join(' / '):'')+
+              (c.formula?' · '+c.formula:'')+
+              (c.tableSlots?.length?' · table in result '+c.tableSlots.join(', '):'')+
+              (c.values?.length?' · '+(c.resolved?'static result ':'result origins ')+c.values.map(arg).join(', '):'')+
+              (c.reason?' · '+c.reason:'')+(c.covered?' · site executed':' · no site hits'),row);
+            for(const loop of c.loops||[]){
+              make('div','ƒ'+loop.proto+' loop PC '+loop.pc+' · '+loop.iterations+
+                ' iterations · '+loop.known+' known fields at loop exit, before return',row);
+              for(const field of loop.fields)
+                make('div','Write PC '+field.pc+' ['+field.key+'] = '+arg(field.value),row);
+            }
+            for(const e of c.effects||[])
+              make('div','Possible '+e.kind+' at PC '+e.pc+' · arg'+(e.arg+1)+'['+(e.key??'?')+']'+
+                (e.write!=null?' from caller write PC '+e.write+' ('+arg(e.source)+')':''),row);
+            for(const x of c.origins||[])
+              make('div','Return PC '+x.pc+' · '+(x.values.map(arg).join(', ')||'no fixed source')+
+                (x.forwarded!=null?' · forwards call at PC '+x.forwarded:''),row);
+          }
+        }
+      }
+      const {replay,shiftedLines}=candidate;
+      const layout=make('select','',box);
+      layout.setAttribute('aria-label',loaded?'Loaded chunk layout':'Candidate layout');
+      make('option','Readable',layout).value='readable';
+      if(candidate.decoded){
+        make('option','Decoded strings · observed',layout).value='decoded';
+        make('div',candidate.stats.decodedFields+' decoded lookups · '+candidate.stats.decodedSites+
+          ' single-value sites · '+candidate.stats.stringSets+' sites with multiple results',box).className='recovery-caption';
+      }
+      if(replay){
+        make('option',candidate.compilerReplay?'Compiler-assisted replay':'Replay with source lines',layout).value='replay';
+        if(candidate.compilerReplay)layout.value='replay';
+      }else layout.hidden=!candidate.decoded;
+      const copyLabel=moduleResult?'Copy table entry point':diagnostic?'Copy diagnostic code':loaded?'Copy loaded chunk':'Copy candidate';
+      const copy=make('button',copyLabel,box);
+      const hint=make('div','',box);hint.className='recovery-caption';
+      const view=make('details','',box);
+      make('summary','View full code',view);
+      const code=()=>layout.value==='decoded'?candidate.decoded:layout.value==='replay'?replay:text;
+      function display(){
+        hint.textContent=layout.value==='decoded'?
+          'Preview only. Observed strings replace calls here. Use Readable or Replay to preserve side effects.':
+          candidate.compilerReplay?(layout.value==='replay'?
+          'Rebuilt from parser structure and compiled values. Original obfuscation may remain.':
+          'Register reconstruction changes the bytes returned by string.dump.'):
+          !replay?'':layout.value==='readable'?
+          'Formatting changes line numbers. Use the replay layout for line-sensitive errors.':
+          (shiftedLines?shiftedLines+' statements could not keep their source line.':'Uses recorded source lines.');
+        const pre=view.querySelector('pre');
+        if(pre)pre.textContent=code();
+        else if(view.open)make('pre',code(),view);
+      }
+      layout.onchange=()=>{copy.textContent=layout.value==='decoded'?'Copy preview':copyLabel;display();};
+      view.ontoggle=display;
+      copy.onclick=async()=>{
+        try{await navigator.clipboard.writeText(code());copy.textContent='Copied';}
+        catch{copy.textContent='Clipboard unavailable · select the code below';view.open=true;}
+      };
+      display();
+    }
+    if(candidate){
+      const box=make('section','');box.className='recovery';
+      drawCandidate(candidate,box);
+    }
+    if(r.returnedTable){
+      const box=make('section','');box.className='recovery';
+      drawCandidate(r.returnedTable,box);
+    }
+    if(r.localLimitProgram){
+      const box=make('section','');box.className='recovery';
+      drawCandidate(r.localLimitProgram,box);
+    }
+    if(r.loadedPrograms?.length){
+      const box=make('section','');box.className='recovery';
+      make('strong','Compiled by loadstring',box).className='recovery-title';
+      make('div','Each chunk has its own entry point. Compilation alone does not confirm execution.',box).className='recovery-caption';
+      const select=make('select','',box);
+      select.setAttribute('aria-label',loadedLabel);
+      make('option','Select a chunk to view',select);
+      const choices=[];
+      for(const chunk of r.loadedPrograms){
+        const label='Event '+chunk.seq+' · '+(chunk.entry==null?countLabel(chunk.source.sourceBytes,'byte'):
+          'ƒ'+chunk.entry+' · '+countLabel(chunk.size,'function'));
+        if(chunk.source){
+          make('option',label+' · captured source',select);
+          choices.push(()=>chunk.source);
+        }
+        if(chunk.reconstruct){
+          make('option',label+' · reconstruction',select);
+          choices.push(chunk.reconstruct);
+        }
+      }
+      const content=make('div','',box);
+      select.onchange=()=>{
+        content.replaceChildren();
+        const chunk=choices[select.selectedIndex-1];
+        if(!chunk)return;
+        try{drawCandidate(chunk(),content,true);}
+        catch{make('div','Unable to reconstruct the full chunk from the recorded instructions.',content);}
+      };
+    }
+    if(r.failure){
+      const {missing,callee,site}=r.failure;
+      const box=make('section','');box.className='failure-info';
+      make('strong','Stopped with an error',box).className='recovery-title';
+      if(site){
+        const op={call:'Function call',index:'Field read',assign:'Field write'}[site.operation];
+        make('div',op+' · ƒ'+site.proto+' PC '+site.pc+' · r'+site.register+' = '+
+          (site.operand==='plain_table'?'table without a metatable':'nil'),box);
+        if(site.definition){
+          const origin={call_result:'the first return value of a call',lookup:'a table lookup',
+            global:'a global lookup',upvalue:'an upvalue',new_table:'a new table',
+            nil_literal:'a nil constant',move:'another register'}[site.definition];
+          make('div','PC '+site.definition_pc+' assigned '+origin+' to r'+site.register+'.',box);
+          if(site.lookup_receiver)
+            make('div','Lookup target · '+({plain_table:'table without a metatable',
+              metatable:'table with a metatable',environment:'execution environment'})[site.lookup_receiver],box);
+          if(site.returned_by){
+            const ret=site.returned_by;
+            make('div','ƒ'+ret.proto+' PC '+ret.pc+' returned '+ret.count+
+              (ret.count===1?' value.':' values.')+' The caller used the first as a function.'+
+              (ret.copies?' Register copies · '+ret.copies:''),box);
+          }
+          if(site.lookup_key)
+            make('div','The lookup used a '+site.lookup_key+' key and returned nil.',box);
+        }
+        if(site.table_entries!=null)
+          make('div','Raw table entries · '+site.table_entries+' · functions · '+site.function_entries,box);
+        if(site.string_keys!=null)
+          make('div','Keys · '+site.string_keys+' string · '+site.number_keys+' number · '+
+            (site.table_entries-site.string_keys-site.number_keys)+' other',box);
+      }else if(callee)make('div','Last recorded call · ƒ'+callee.proto+' PC '+callee.pc+' · '+callee.type,box);
+      if(r.failure.offline)
+        make('div','An HTTP request was blocked. The run ended with the network-disabled error. An exact local response can be supplied for offline testing.',box);
+      if(r.failure.tableCall)
+        make('div','The call targeted a table with no metatable. It has no __call handler.',box);
+      if(r.failure.approximate)
+        make('div','This run used an estimated geometry result. Its effect on the failure is unknown.',box);
+      if(missing.length)make('pre','Keys read as nil · cause unverified\n'+missing.join(', '),box);
+      if(r.runtime==='lua53'&&!r.settings.legacy53&&missing.some(k=>k==='_G.getfenv'||k==='_G.setfenv'))
+        make('div','The Lua 5.3 worker uses _ENV. Reads of Lua 5.1 environment functions returned nil. To test guest function environments, select Isolated · Lua 5.3 + legacy APIs in the desktop logger.',box);
+      if(r.settings.profile?.executor==='plain'&&missing.some(k=>/^(getgenv|\[getgenv\])$/.test(k)))
+        make('div','The plain profile does not provide getgenv. To test it offline, select Isolated · Luau + guest APIs in the desktop logger.',box);
+    }
     if(r.observedResult){
       const {lines,result,other}=r.observedResult;
       const box=make('section','');box.className='recovery';
@@ -129,23 +484,46 @@ const Overview=(()=>{
       search.placeholder='Filter by function or text';
       search.setAttribute('aria-label',search.placeholder);
       const summary=make('div','',box);summary.className='recovery-caption';
-      const items=pieces.map(f=>{
-        const row=make('details','',box);
-        const name='ƒ'+f.proto+(f.params?' ('+f.params.join(', ')+')':'');
-        make('summary',name+' · '+(f.complete?'full instruction range':'fragment')+
+      // Share identical display text, not identities or closure environments.
+      const groups=new Map();
+      for(const f of pieces){
+        const key=JSON.stringify([f.text,f.params,f.captures,!!f.complete,!!f.nestedSource,!!f.empty,
+          f.observed==null?null:f.observed>0]);
+        if(!groups.has(key))groups.set(key,{f,ids:[]});
+        groups.get(key).ids.push('ƒ'+f.proto);
+      }
+      const items=[...groups.values()].map(({f,ids})=>{
+        const hit=f.observed==null?'':f.observed?' · observed sites':' · static only';
+        const name=ids[0]+(f.params?' ('+f.params.join(', ')+')':'');
+        const title=name+' · '+(f.complete?'full instruction range':'fragment')+hit+
           (f.nestedSource?' · nested source':'')+(f.captures?.length?' · captures '+f.captures.join(', '):'')+
-          ' · '+countLabel(f.text.split('\n').length,'line'),row);
-        row.ontoggle=()=>{if(row.open&&!row.querySelector('pre'))make('pre',f.text,row);};
-        return {row,text:(row.textContent+' '+f.text).toLowerCase()};
+          ' · '+countLabel(f.text.split('\n').length,'line')+(ids.length>1?' · '+ids.length+' identical bodies':'');
+        return {f,ids,title,text:(title+' '+ids.join(' ')+' '+f.text).toLowerCase()};
       });
+      const list=make('div','',box),more=make('button','Show more',box);
+      let matches=[],shown=0;
+      function append(){
+        for(const {f,ids,title} of matches.slice(shown,shown+64)){
+          const row=make('details','',list);
+          make('summary',title,row);
+          row.ontoggle=()=>{
+            if(!row.open||row.querySelector('pre'))return;
+            if(ids.length>1)make('div','Matching text only · '+ids.join(', '),row);
+            make('pre',f.text,row);
+          };
+          if(!shown&&!prior)row.open=true;
+          shown++;
+        }
+        summary.textContent=shown+' / '+matches.length+' bodies · '+pieces.length+' fragments · behavior unverified';
+        more.hidden=shown===matches.length;
+      }
+      more.onclick=append;
       search.oninput=()=>{
         const q=search.value.trim().toLowerCase();
-        let n=0;
-        for(const {row,text} of items){row.hidden=!text.includes(q);if(!row.hidden)n++;}
-        summary.textContent=n+' / '+pieces.length+' fragments · behavior unverified';
+        matches=items.filter(item=>item.text.includes(q));
+        list.replaceChildren();shown=0;append();
       };
       search.oninput();
-      if(items.length&&!prior)items[0].row.open=true;
     }
     if(r.parts?.pieces.length)fragments(r.parts.pieces,false);
     if(r.parts?.failures.length){
@@ -248,11 +626,14 @@ const Overview=(()=>{
       const details=make('details','',box);
       make('summary','Data flow · '+countLabel(graph.merges?.length||0,'merge')+' · '+
         countLabel(graph.unresolved.length,'unresolved site'),details);
-      const def=id=>'PC '+graph.nodes[id].pc+' '+graph.nodes[id].op;
+      const def=id=>'ƒ'+graph.nodes[id].proto+' PC '+graph.nodes[id].pc+' '+graph.nodes[id].op;
+      showArms(graph.paths,details);
+      for(const c of (graph.calls||[]).slice(0,64))
+        make('div',def(c.site)+' → ƒ'+c.callee+' · possible returns '+c.returns.map(def).join(', '),details);
       const paths=graph.slices||[],isReturn=x=>graph.nodes[x.sink].op==='RETURN';
       for(const path of [...paths.filter(isReturn).slice(0,32),...paths.filter(x=>!isReturn(x)).slice(0,32)]){
         const trace=make('details','',details);
-        make('summary','ƒ'+graph.nodes[path.sink].proto+' '+def(path.sink)+' · '+path.dependencies.length+
+        make('summary',def(path.sink)+' · '+path.dependencies.length+
           ' sites'+(path.roots.length?' · '+path.roots.slice(0,12).join(', '):'')+
           (path.gaps.length||path.truncated?' · partial':''),trace);
         make('pre',path.dependencies.slice(0,128).map(def).join('\n')+(path.dependencies.length>128?'\n…':''),trace);
@@ -262,9 +643,22 @@ const Overview=(()=>{
           (m.parameter?'parameter, ':'')+m.sources.map(def).join(', '),details);
       for(const id of graph.unresolved.slice(0,64)){
         const n=graph.nodes[id];
-        make('div','ƒ'+n.proto+' '+def(id)+' · '+(n.inputs.filter(x=>x.from===null)
+        make('div',def(id)+' · '+(n.inputs.filter(x=>x.from===null)
           .map(x=>x.origin).join(', ')||'missing operand'),details);
       }
+    }
+  }
+  function showArms(paths,box){
+    if(!paths?.length)return;
+    const list=make('details','',box);
+    make('summary','Unobserved branch blocks · static only (up to 64)',list);
+    for(const p of paths.slice(0,64)){
+      const row=make(p.preview?.length?'details':'div','',list);
+      make(p.preview?.length?'summary':'span','ƒ'+p.proto+' PC '+p.pc+' → PC '+p.start+
+        (p.line?' · L'+p.line:'')+' · '+countLabel(p.sites,'instruction')+
+        ' · '+p.branches+' nested tests · '+p.calls.length+' calls · '+p.returns.length+' returns · '+
+        p.exit+(p.partial?' · partial':''),row);
+      if(p.preview?.length)make('pre',p.preview.map(x=>'PC '+x.pc+'  '+x.text).join('\n'),row);
     }
   }
   function showInputs(profile,conditions,seed,arg){
@@ -283,7 +677,7 @@ const Overview=(()=>{
       (job?.plugin_id?'  ·  '+job.plugin_id+' '+job.status:''));
     if(problem)make('pre',problem);
     if(v){
-      make('div',v.runtime+'  ·  '+v.status+'  ·  '+v.usage.events+' events  ·  '+
+      make('div',v.runtime+(v.settings.legacy53?' + legacy APIs':'')+'  ·  '+v.status+'  ·  '+v.usage.events+' events  ·  '+
         (v.usage.ms==null?'duration unknown':v.usage.ms+' ms')+'  ·  '+data.runs.length+' primary reports  ·  '+
         v.related.length+' related records');
       make('div','Branch samples '+v.counts.retained+' / '+(v.counts.total??'unknown')+
@@ -294,7 +688,7 @@ const Overview=(()=>{
     }else if(selected==='Static'){
       if(source)make('div',source.functions.length+' function declarations  ·  '+source.blocks.length+' blocks');
       if(job?.status==='complete'){
-        make('h3','Plugin candidate · '+(job.details?.kind||'text')+' · '+(job.details?.elapsed_ms??'?')+' ms');
+        make('h3','Plugin result · '+(job.details?.kind||'text')+' · '+(job.details?.elapsed_ms??'?')+' ms');
         make('pre',job.result);
       }
       if(legacyState?.static_result)make('pre',legacyState.static_result);
@@ -305,7 +699,7 @@ const Overview=(()=>{
     }else if(selected==='Dynamic'){
       if(legacyState)make('pre',legacyState.dynamic_result??legacyState.reconstructed);
       for(const [i,r] of (data?.runs||[]).entries()){
-        make('h3','Run '+(i+1)+' · '+r.runtime+' · '+r.status);
+        make('h3','Run '+(i+1)+' · '+r.runtime+(r.settings.legacy53?' + legacy APIs':'')+' · '+r.status);
         make('div','Sampled events · statement numbers and instruction outcomes');
         make('pre',r.visits.slice(0,500).map(x=>x.label).join(' ')+(r.visits.length>500?' …':''));
         if(r.detailOrder.length){
@@ -324,6 +718,7 @@ const Overview=(()=>{
       if(job?.error)make('pre',job.error);
       for(const [i,r] of (data?.runs||[]).entries()){
         make('h3','Run '+(i+1)+' · '+r.engine+' · '+(r.source||'unknown source'));
+        showFailure(r,true);
         make('pre',JSON.stringify({stages:r.stages,settings:r.settings,usage:r.usage,windows:r.windows,stop:r.stop},null,2));
         for(const d of r.diagnostics)make('div',d.type+'  '+(d.at?'#'+d.at+'  ':'')+d.kind+'  '+d.detail);
         const saved=reports[i][0]?.analysis_snapshot;
@@ -359,6 +754,10 @@ const Overview=(()=>{
       for(const [i,r] of data.runs.entries()){
         make('h3','Run '+(i+1)+'  ·  '+r.status+(r.changes.length?'  ·  '+r.changes.join(', '):''));
         showInputs(r.settings.profile,r.conditions,r.settings.seed);
+        if(r.settings.strictServices)make('div','Service lookup · declared members and local children');
+        if(Number.isInteger(r.settings.tableSeed))make('div','Lua table seed · '+r.settings.tableSeed);
+        if(r.settings.epoch!=null)make('div','Replay epoch · '+r.settings.epoch+' ms');
+        if(r.settings.tickUs!=null)make('div','Guest clock · '+r.settings.tickUs+' µs per read');
         make('pre',r.outputs.slice(0,32).join('\n'));
         for(const other of r.related){
           make('div',other.kind+' · '+other.status+' · '+other.reason+' '+(other.changes||[]).join(', '));
@@ -403,9 +802,15 @@ const Overview=(()=>{
         }
         make('h3','Runtime sites · aggregate counts and sampled order');
         make('pre',r.order.slice(0,500).map(x=>x.label).join(' ')+(r.order.length>500?' …':''));
+        const classified=r.sites.filter(s=>s.truth);
+        if(classified.length){
+          const mixed=classified.filter(s=>s.truth.yes&&s.truth.no).length;
+          make('div',classified.length+' sites with inferred truth counts · '+mixed+' took both outcomes · unsampled sites excluded');
+        }
         for(const s of r.sites.slice(0,500)){
           const observed=s.total==null?'counts unknown':s.jumps+' jump / '+s.passes+' pass / '+s.unknown+' unknown';
-          sourceJump(s.sid,'L'+s.line+'   PC '+s.key+'   '+observed+'   '+s.samples+(s.samples===1?' sample   ':' samples   ')+
+          sourceJump(s.sid,'L'+s.line+'   PC '+s.key+'   '+observed+
+            (s.truth?'   inferred '+s.truth.yes+' true / '+s.truth.no+' false':'')+'   '+s.samples+(s.samples===1?' sample   ':' samples   ')+
             (s.omitted??'?')+' omitted   '+(s.sid?'candidate @'+s.sid:'unmapped')+
             (s.method?' · '+s.method+(s.bytes?' · bytes '+s.bytes.join('–'):''):'')+
             (next.has(s.sid)?'   static '+next.get(s.sid).join(' · '):''));

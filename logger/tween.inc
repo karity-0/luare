@@ -341,7 +341,7 @@ int invoke(lua_State* L,int id,string_view op,const string& call){
             lua_pop(L,3);
         }
         if(t.castFailure || t.repeat>=0){
-            double duration=t.castFailure?t.delay+1./60.:period(t)*(1.+t.repeat);
+            double duration=t.castFailure?t.delay+s.frameTime():period(t)*(1.+t.repeat);
             double due=taskDue(L,std::max(0.,duration-t.elapsed));
             auto co=lua_newthread(L);
             lua_pushinteger(co,id);lua_pushcclosure(co,complete,"Tween.Completed",1);

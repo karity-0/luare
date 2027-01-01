@@ -1,7 +1,7 @@
 // Profile only a directory of measure.py --dump outputs. Never evaluate guest text.
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const dir=process.argv[2];
-const api=vm.runInNewContext(['trace_ir','execution','vm_flow','analysis'].map(
+const api=vm.runInNewContext(['trace_ir','lua53_ir','execution','vm_flow','analysis'].map(
   f=>fs.readFileSync(path.join(__dirname,'../ui',f+'.js'),'utf8')).join('\n')+
   '\n;({decompileTrace,parseVMTape,Analysis,decodeExecution})');
 const runs=fs.readdirSync(dir).filter(f=>f.endsWith('.jsonl')).sort().map(f=>

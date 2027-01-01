@@ -213,7 +213,7 @@ struct TraceProgram {
     std::vector<Function> functions;
     int root=-1, words=0;
     size_t bytes=0;
-    bool enabled=false;
+    bool enabled=false,needsPool=false;
 
     static string name(TString* t){
         return t && t->len<=64 ? quote(string_view(getstr(t),t->len),true) : "null";
@@ -546,6 +546,7 @@ struct TraceProgram {
                 if(t->len<=(pending?512u:2048u)){
                     x.data.assign(getstr(t),t->len);args.quoted=true;
                 }else if(pending)++omitted;
+                else needsPool=true;
             }
         }
         if(pending)return;
@@ -553,8 +554,18 @@ struct TraceProgram {
         bytes+=x.data.size();
         if(bytes>262144)enabled=false;
     }
-    string archive(size_t used) const {
-        if(!reason)return {};
+    string archive(size_t used) {
+        if(!reason){
+            if(!needsPool)return {};
+            // Long strings are absent from the inline preview. Preserve the
+            // original pool and the dense visit counts at terminal export.
+            std::fill(index.counts.begin(),index.counts.end(),InstructionIndex::Count{});
+            for(size_t id=0;id<functions.size();++id){
+                const auto& sites=functions[id].sites;
+                for(size_t i=0;i<sites.size();++i)if(sites[i].hits)
+                    index.visit(int(id),int(i),sites[i].before,sites[i].hits);
+            }
+        }
         constexpr size_t budget=16*MiB-128*1024;
         return index.report(root,used<budget?budget-used:0);
     }

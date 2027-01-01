@@ -1,4 +1,4 @@
-# luaRE 2.2.0
+# luaRE
 
 Read Lua and Luau source, follow branches, and inspect what ran.
 

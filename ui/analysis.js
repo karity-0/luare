@@ -4,6 +4,23 @@ const Analysis=(()=>{
   const count=v=>integer(v)&&v>=0;
   const address=(p,i)=>p+'/'+i;
   const list=v=>Array.isArray(v)?v:[];
+  // Reject shortened previews, escaped bytes, normalized CRLF and invalid
+  // text in imported reports. The worker counts UTF-8 bytes, not JS units.
+  function loadedSource(row,retained){
+    const n=row.source_bytes,full=retained&&typeof row.chunk_source==='string';
+    if(!count(n)||n>256*1024)return null;
+    if(!full&&(row.preview_escaped||row.preview_omitted||row.preview_bytes!==n||n>8192))return null;
+    const text=full?row.chunk_source:row.preview;
+    if(typeof text!=='string'||text.length>n||
+       /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ufeff]/.test(text))return null;
+    let bytes=0;
+    for(const c of text){
+      const cp=c.codePointAt(0);
+      if(cp>=0xd800&&cp<=0xdfff)return null;
+      bytes+=cp<128?1:cp<2048?2:cp<65536?3:4;
+    }
+    return bytes===n?text:null;
+  }
   // Dense source is split at AST statement boundaries. Luau numbers the
   // nested functions in closing order. Require a complete matching tree
   // before using that order, then align by opcode and *compiled* constants.
@@ -17,7 +34,7 @@ const Analysis=(()=>{
     if(!functions.every(f=>ends.has(f.id))||new Set(ends.values()).size!==root)return;
     [...functions].sort((a,b)=>ends.get(a.id)-ends.get(b.id)).forEach((f,i)=>owners.set(f.id,i));
     owners.set('main',root);
-    const src=new Map(),sites=new Map();
+    const src=new Map(),sites=new Map(),guards=new Map();
     const add=(map,key,val)=>{
       if(!map.has(key))map.set(key,[]);
       map.get(key).push(val);
@@ -32,6 +49,25 @@ const Analysis=(()=>{
       if(s.kind==='for'){add(src,prefix+'for',entry);continue;}
       if(!['if','elseif','while'].includes(s.kind))continue;
       const m=/^(?:if|elseif|while)\s*(.+?)\s*(?:then|do)$/.exec(s.text);
+      // Use the AST byte ranges for parenthesized tests and short-circuit
+      // conjunctions. Only accept a single, unambiguous compiled comparison.
+      // A disjunction can reverse a jump, so don't infer its direction here.
+      if(m&&s.text.length===s.bytes[1]-s.bytes[0]&&
+         !/\b(?:function|return)\b/.test(m[1])&&
+         !/\b(?:or|not)\b|["'`]|--|[\r\n]/.test(m[1])){
+        for(const guard of list(s.conditions).slice(0,32)){
+          const span=guard?.bytes;
+          if(guard?.family!=='condition'||!Array.isArray(span)||span.length!==2||
+             !span.every(count)||span[0]<s.bytes[0]||span[1]>s.bytes[1]||span[0]>=span[1])continue;
+          const part=s.text.slice(span[0]-s.bytes[0],span[1]-s.bytes[0]);
+          const atom=/^([a-zA-Z_]\w*|-?(?:0[xX][a-fA-F0-9]+|\d+))\s*(<=|>=|==|~=|<|>)\s*([a-zA-Z_]\w*|-?(?:0[xX][a-fA-F0-9]+|\d+))$/.exec(part);
+          if(!atom)continue;
+          const left=Number.isSafeInteger(Number(atom[1])),right=Number.isSafeInteger(Number(atom[3]));
+          if(left===right)continue;
+          const tag=left?signature(reverse[atom[2]],atom[1]):signature(atom[2],atom[3]);
+          add(guards,prefix+tag,{...entry,span,method:'AST comparison'});
+        }
+      }
       if(!m||/\b(?:and|or|not)\b|["'`]/.test(m[1]))continue;
       const x=/^([^<>=~]+)(<=|>=|==|~=|<|>)([^<>=~]+)$/.exec(m[1]);
       if(!x)continue;
@@ -78,6 +114,11 @@ const Analysis=(()=>{
     if(budget<0)return;
     for(const [signature,keys] of sites){
       const matches=src.get(signature);
+      const extra=guards.get(signature);
+      if(!matches&&keys.length===1&&extra?.length===1){
+        hints.set(keys[0].key,extra[0]);
+        continue;
+      }
       if(!matches||keys.length!==matches.length)continue;
       if(keys.length>1&&!index&&!tail.static_ir)continue;
       keys.forEach(({key,loop},i)=>{
@@ -244,13 +285,117 @@ const Analysis=(()=>{
     }
     return {checked,conflicts};
   }
+  // Render a bounded explanation for imported reports as well as live ones.
+  // Never interpret a register value, key or guest-supplied API name as code.
+  function explainFailure(tail,rowsInRun){
+    const report=tail.failure_diagnosis;
+    if(!report||!Array.isArray(report.chain)||report.chain.length>42)return null;
+    const background=tail.event==='return'&&report.category==='background'&&count(report.background_event)
+      &&rowsInRun.find(r=>r.seq===report.background_event&&['task_error','callback_error'].includes(r.event));
+    if(!background&&!['error','limit','suspended'].includes(tail.event))return null;
+    const safe=(v,n=80)=>typeof v==='string'?v.slice(0,n).replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g,' '):'';
+    const labels=new Map([
+      ['network','External request blocked by the offline worker'],
+      ['background','The main thread returned, but a task or callback failed'],
+      ['budget','Execution budget reached. Completion is unknown'],
+      ['waiting','Execution suspended. Check pending events and timers'],
+      ['nil receiver','Field access on nil'],
+      ['nil callee','The call target was nil'],
+      ['nil arithmetic','Arithmetic used a nil operand'],
+      ['nil comparison','Comparison used a nil operand'],
+      ['invalid place','Invalid teleport destination. The current profile has PlaceId 0'],
+      ['table call','A table was called as a function'],
+      ['concat types','Incompatible values in concatenation'],
+      ['argument','Invalid function argument'],
+      ['unresolved','Runtime cause unresolved']
+    ]);
+    const title=labels.get(report.category);
+    if(!title)return null;
+    const rows=report.chain,seen=new Set();
+    for(const x of rows){
+      if(!x||![x.step,x.id,x.proto,x.pc,x.line].every(count)||!x.id||seen.has(x.id)||
+         !['read','write','call','bind','calc','return'].includes(x.kind)||
+         !Array.isArray(x.args)||x.args.length>13||!Array.isArray(x.refs)||x.refs.length!==x.args.length||
+         !x.refs.every(n=>count(n)&&n<x.id))return null;
+      seen.add(x.id);
+    }
+    const root=rows[0],site=tail.failure_site||list(tail.frames)[0];
+    if(root&&(!site||root.pc!==site.pc||root.proto!==site.proto||
+      root.step!==(tail.observed_steps??tail.detail_trace?.steps)))return null;
+    const place=x=>'L'+x.line+' · ƒ'+x.proto+' PC '+x.pc;
+    const format=(x,links)=>{
+      const op=safe(x.op),a=x.args.map((v,i)=>safe(v)+(links&&seen.has(x.refs[i])?' #'+x.refs[i]:''));
+      const slot=(/^[A-Za-z_]\w{0,47}$/.test(safe(x.local))?safe(x.local)+' ':'')+
+        (count(x.register)&&x.register<256?'r'+x.register:'');
+      let expr;
+      if(x.kind==='read'||x.kind==='write'){
+        expr=(count(x.table)&&x.table?'T'+x.table:a[0])+'['+a[1]+']'+(x.kind==='write'?' ← '+a[2]:'');
+      }else if(x.kind==='calc')expr=a.length===1?op+a[0]:a.join(' '+op+' ');
+      else expr=op+'('+a.join(', ')+')';
+      if(x.value!==undefined)expr+=' → '+safe(x.value);
+      if(links&&seen.has(x.possible_write))expr+=' · possible write #'+x.possible_write;
+      if(links&&seen.has(x.possible_move))expr+=' · possible copy #'+x.possible_move+' (destination unverified)';
+      if(links&&seen.has(x.callee))expr+=' · callee #'+x.callee;
+      return (slot?slot+'  ':'')+expr;
+    };
+    const origin=rows.find(x=>x.id===report.producer);
+    const lines=rows.map(x=>'#'+x.id+'  '+place(x)+'  '+format(x,true));
+    const summary=[];
+    if(report.category==='waiting'){
+      const pending=rowsInRun.find(r=>r.event==='task_pending'&&r.task_thread===tail.thread);
+      if(tail.reason==='event budget')summary.push('Event budget reached while waiting for a timer');
+      else if(pending)summary.push(safe(pending.code,160));
+    }
+    if(report.category==='budget'){
+      for(const key of ['compact_retry','effects_retry','prior_compact_retry','detail_retry']){
+        const retry=rowsInRun[0]?.[key];
+        if(retry?.status==='error'&&safe(retry.reason))summary.push(key+' · '+safe(retry.reason,160));
+      }
+    }
+    if(root)summary.push(place(root)+'  '+format(root,false));
+    const direct=rows.find(x=>x.id===(root?.callee&&['nil callee','table call'].includes(report.category)
+      ?root.callee:root?.refs[report.operand-1]));
+    if(direct&&direct!==origin){
+      summary.push('Immediate input · '+place(direct)+'  '+format(direct,false));
+      const write=rows.find(x=>x.id===direct.possible_write);
+      if(write)summary.push('Possible write · '+place(write)+'  '+format(write,false));
+    }
+    if(origin)summary.push((report.indirect?'Possible source':'Observed source')+' · '+place(origin)+'  '+format(origin,false));
+    const ret=tail.failure_site?.returned_by;
+    if(ret&&count(ret.proto)&&count(ret.pc))summary.push('Returned by ƒ'+ret.proto+' PC '+ret.pc);
+    if(origin?.value==='nil'&&origin.op==='global'){
+      const env=report.environment;
+      if(env?.profile==='executor'&&['getgenv','request','readfile','writefile','identifyexecutor'].includes(env.api)&&
+        origin.args[0]===JSON.stringify(env.api)&&['returned','different failure','background error',
+          'same failure','incomplete','unverified'].includes(env.outcome)){
+        summary.push('Missing global · '+env.api+' · offline guest profile · '+env.outcome+
+          (count(env.blocked)?' · blocked operations '+env.blocked:''));
+      }else summary.push('The global was nil in this environment. Check the runtime profile and initialization order.');
+    }
+    if(origin?.kind==='read'&&origin.value==='nil'&&origin.args[1]==='"identifyexecutor"')
+      summary.push('The table lookup returned nil. The guest API profile provides a simulated identifyexecutor global.');
+    if(direct?.value==='nil'&&direct.kind==='read'&&tail.failure_site?.lookup_receiver==='plain_table')
+      summary.push('The field was missing on a plain table. Its initialization is unresolved.');
+    const calls=rows.filter(x=>x.kind==='call'&&/^[a-zA-Z_][\w.]*$/.test(safe(x.op))&&!/^fn\d+$/.test(x.op));
+    const apis=[...new Set(calls.map(x=>safe(x.op)))];
+    if(apis.length)summary.push('Calls in trace · '+apis.join(', '));
+    const input=calls.find(x=>/^buffer\.read/.test(x.op)&&x.value!==undefined);
+    if(input)summary.push('Possible input · '+place(input)+'  '+format(input,false));
+    if(rows.some(x=>x.possible_move))summary.push('Possible table.move copy. Destination identity is unverified.');
+    if(report.truncated===true)summary.push('Some earlier inputs were omitted from this trace.');
+    return {title,message:safe((background||tail).code,320),summary,lines,
+      evidence:report.evidence==='matched replay'?'Matched replay':'Original run',
+      replay:safe(report.replay),uncertain:rows.some(x=>x.possible_write)};
+  }
   function inspect(rows,context=null,index=1){
     const head=rows[0]||{},tail=rows.at(-1)||{},session=context?.session||'import';
     const run=session+'/'+index, runtime=head.runtime||(/^-- Lua 5\.3/.test(head.code)?'lua53':
       tail.trace_ir||tail.ir_index||tail.ir_windows||tail.prior_windows||head.optimization!=null?'luau':'unknown');
     const diagnostics=[],evidence=[],order=[],sites=[],blocks=Object.create(null);
     const byLine=new Map(),bySite=new Map(),seen=new Set(),seenLines=new Set();
+    let conflicting=false;
     const diagnostic=(kind,at=null,detail='',type='UNRESOLVED')=>{
+      if(type==='CONFLICTING')conflicting=true;
       if(diagnostics.length<512)diagnostics.push({kind,at,detail,type,run});
       else if(diagnostics.length===512)diagnostics.push({kind:'more diagnostics omitted',run,type:'UNRESOLVED'});
     };
@@ -342,14 +487,14 @@ const Analysis=(()=>{
         }
       }
       const s=bySite.get(key);
-      if(s.line!==r.line)conflict('site line conflict',r,key);
+      if(s.line!==r.line){s.ambiguous=true;conflict('site line conflict',r,key);}
       return s;
     }
     function summary(r){
       const s=site(r);
       if(!s)return;
       if(s.total!==null||![r.jumps,r.passes,r.unknown].every(count)||
-         !count(r.jumps+r.passes+r.unknown)){conflict('count conflict',r,s.key);return;}
+         !count(r.jumps+r.passes+r.unknown)){s.ambiguous=true;conflict('count conflict',r,s.key);return;}
       Object.assign(s,{total:r.jumps+r.passes+r.unknown,jumps:r.jumps,passes:r.passes,unknown:r.unknown,
         jumpLine:r.jump_line,passLine:r.pass_line,possible:[r.target,r.fallthrough].filter(count)});
       for(const [n,pc] of [[r.jumps,r.target],[r.passes,r.fallthrough]]){
@@ -385,7 +530,18 @@ const Analysis=(()=>{
         const value=typeof r.result==='boolean'?r.result:null;
         const jumped=value!==null&&typeof r.jump_when_true==='boolean'?value===r.jump_when_true:null;
         const dst=jumped===null?null:jumped?r.target:r.fallthrough;
-        if(count(dst)&&r.destination!==dst)conflict('branch conflict',r,s.key);
+        if(count(dst)&&r.destination!==dst){s.ambiguous=true;conflict('branch conflict',r,s.key);}
+        // Lua 5.3 summaries report jumps and passes. Infer truth counts only
+        // when samples at this exact PC agree on the branch polarity.
+        if(runtime==='lua53'&&jumped!==null){
+          if(s.jumpWhenTrue!==undefined&&s.jumpWhenTrue!==r.jump_when_true){
+            s.ambiguous=true;conflict('branch polarity',r,s.key);
+          }
+          s.jumpWhenTrue=r.jump_when_true;
+          const field=jumped?'sampleJump':'samplePass';
+          if(!count(r.destination)||(s[field]!==undefined&&s[field]!==r.destination))s.ambiguous=true;
+          s[field]=r.destination;
+        }
         if(jumped===true)s.jumpSamples++;
         if(jumped===false)s.passSamples++;
         s.samples++;
@@ -437,7 +593,15 @@ const Analysis=(()=>{
       if(s.total!==null){
         if(s.total<s.samples||s.jumps<s.jumpSamples||s.passes<s.passSamples||
            s.observed.some(pc=>s.possible.length===2&&!s.possible.includes(pc)))conflict('count conflict',null,s.key);
-        else s.omitted=s.total-s.samples;
+        else{
+          s.omitted=s.total-s.samples;
+          if(!invalidRun&&!s.ambiguous&&s.jumpWhenTrue!==undefined&&s.possible.length===2&&
+             s.jumpSamples+s.passSamples===s.samples&&
+             (!s.jumpSamples||s.sampleJump===s.possible[0])&&(!s.passSamples||s.samplePass===s.possible[1])){
+            s.truth={yes:s.jumpWhenTrue?s.jumps:s.passes,no:s.jumpWhenTrue?s.passes:s.jumps};
+            s.evidence.push('INFERRED');
+          }
+        }
       }
       s.sampled||=s.omitted>0||unscoped&&s.total===null;
       if(s.sampled||s.unknown)diagnostic('incomplete branch detail',null,s.key);
@@ -455,7 +619,8 @@ const Analysis=(()=>{
       if(decoded.invalid||!decoded.recognized)diagnostic('invalid detail references');
       else{
         execution=decoded.ops;
-        if(decoded.sampled)diagnostic('detail window clipped');
+        if(decoded.sampled)diagnostic(tail.detail_trace.clipped?'detail window clipped':'detail steps sampled',
+          tail.seq,tail.detail_trace.covered+' / '+tail.detail_trace.steps+' steps');
         for(const op of decoded.ops.slice(1)){
           if(op.kind!=='if'&&op.kind!=='loop')continue;
           const key=address(op.proto,op.pc),s=bySite.get(key);
@@ -613,7 +778,7 @@ const Analysis=(()=>{
         profile:t?.profile,conditions:list(t?.conditions).slice(0,32)});
       if(t?.retained!=null&&!!t.retained!==!!fragment)conflict('retention mismatch',null,i+1);
     }
-    for(const k of ['effects_retry','compact_retry','prior_compact_retry','approximate_run','opaque_retry']){
+    for(const k of ['effects_retry','compact_retry','prior_compact_retry','detail_retry','approximate_run','opaque_retry']){
       const retry=head[k];
       if(retry)related.push({id:run+'/'+k,kind:k,status:retry.status||String(retry),reason:'retry metadata only'});
     }
@@ -621,6 +786,104 @@ const Analysis=(()=>{
       for(const [i,p] of list(r.ui_paths).entries())related.push({id:run+'/input/'+r.seq+'/'+i,kind:'simulated input',
         status:p?.status,reason:p?.clipped?'partial replay':'separate replay',observations:{outputs:list(p?.rows).map(x=>x?.code)}});
       if(r.ui_skipped)diagnostic('unexplored inputs',r.seq,r.ui_skipped);
+    }
+    // Whole input reconstruction includes paths that did not execute. Keep
+    // it distinct from the observed-only decompiler and fragment exports.
+    const dynamic=!invalidRun&&runtime==='luau'&&typeof recoverDynamicTrace==='function'?
+      recoverDynamicTrace(tail.dynamic_trace):null;
+    let program=null,staticProgram=null,localLimitProgram=null;
+    const interrupted=['error','limit','suspended'].includes(tail.event);
+    const eligible=head.event==='start'&&!invalidRun&&!conflicting;
+    const separate=indexIR?.prior&&!tail.trace_ir&&!tail.static_ir;
+    const primary=indexIR&&!indexIR.prior?indexIR:null;
+    const loadedPrograms=[];
+    if(eligible&&runtime==='lua53'&&head.legacy53===true&&head.retain_chunks===true){
+      // Lua 5.3 reports source per load without Luau prototype ranges.
+      let remaining=1024*1024;
+      for(const row of rows){
+        if(row.event!=='source_load'||row.compiled!==true||row.operation!=='loadstring')continue;
+        if(loadedPrograms.length>=128)break;
+        const text=loadedSource(row,true);
+        if(text===null||row.source_bytes>remaining)continue;
+        remaining-=row.source_bytes;
+        const source={text,sourceBytes:row.source_bytes};
+        loadedPrograms.push({seq:row.seq,source,recover:()=>source});
+      }
+    }
+    if(eligible&&runtime==='luau'){
+      let end=primary?primary.root+1:1;
+      for(const row of rows){
+        if(row.event!=='source_load'||row.compiled!==true||row.operation!=='loadstring')continue;
+        const {entry_proto:entry,prototype_count:size}=row;
+        if(!count(entry)||!count(size)||!size||entry<end||entry+size>1048576){
+          loadedPrograms.length=0;
+          diagnostic('ambiguous loaded prototype range',row.seq);
+          break;
+        }
+        end=entry+size;
+        if(loadedPrograms.length>=32)continue;
+        const text=loadedSource(row,head.retain_chunks===true);
+        const chunk={entry,size,seq:row.seq};
+        if(text!==null)chunk.source={text,functions:size,sourceBytes:row.source_bytes};
+        if(primary){
+          try{
+            const scope=loadedProgramIndex(primary,entry,size);
+            chunk.reconstruct=()=>recoverProgram(null,scope,head.optimization);
+          }catch(e){if(!chunk.source)diagnostic('loaded program unavailable',row.seq,e.message);}
+        }
+        if(chunk.source||chunk.reconstruct){
+          chunk.recover=()=>chunk.source||chunk.reconstruct();
+          loadedPrograms.push(chunk);
+        }
+      }
+    }
+    if(tail.lua53_ir_omitted)diagnostic('Lua 5.3 compiler plan omitted');
+    if(tail.lua53_replay_omitted)diagnostic('Lua 5.3 replay omitted',null,tail.lua53_replay_omitted);
+    if(eligible&&runtime==='lua53'&&tail.lua53_ir&&(tail.event==='return'||interrupted)){
+      try{
+        staticProgram=recoverLua53(tail.lua53_ir);
+        stages.program='static candidate';
+      }catch(e){diagnostic('program recovery',null,e.message);}
+    }
+    // This plan belongs to a compiler-only diagnostic copy. Keep it out
+    // of the original candidate, coverage and execution verdicts.
+    const copy=tail.local_limit_plan;
+    if(eligible&&runtime==='lua53'&&rows.length===2&&tail.event==='error'&&!tail.lua53_ir&&!tail.lua53_ir_omitted&&
+       typeof tail.code==='string'&&tail.code.includes(': too many local variables (limit is 200) in ')&&
+       copy&&Array.isArray(copy.blocks)&&copy.blocks.length&&copy.blocks.length<=16384&&
+       copy.blocks.every(b=>Array.isArray(b)&&b.length===2&&integer(b[0])&&b[0]>=200&&
+         b[0]<=10485760&&integer(b[1])&&b[1]>0&&b[1]<200)){
+      try{
+        const bindings=copy.blocks.reduce((n,b)=>n+b[0],0);
+        const slots=copy.blocks.reduce((n,b)=>n+b[1],0);
+        localLimitProgram={...recoverLua53(copy.ir,true),bindings,slots};
+        if(integer(copy.scopeGroups)&&copy.scopeGroups>0&&copy.scopeGroups<=bindings)
+          localLimitProgram.scopeGroups=copy.scopeGroups;
+        if(integer(copy.commentOnlyBranches)&&copy.commentOnlyBranches>0&&copy.commentOnlyBranches<=10485760)
+          localLimitProgram.commentOnlyBranches=copy.commentOnlyBranches;
+        if(integer(copy.trailingErrorLine)&&copy.trailingErrorLine>0&&copy.trailingErrorLine<=10485760)
+          localLimitProgram.trailingErrorLine=copy.trailingErrorLine;
+        diagnostic('local limit diagnostic',null,'Compiled a separate copy without execution','INFERRED');
+      }catch(e){diagnostic('local limit recovery',null,e.message);}
+    }
+    if(eligible&&runtime==='luau'&&(tail.event==='return'||interrupted&&indexIR)&&
+       (!render||render.holes)&&(primary||separate||staticOK&&recoveryData)&&
+       (!tail.trace_ir||recoveryData)&&(!tail.static_ir||staticOK)){
+      try{
+        if(separate){
+          program=recoverProgram(null,indexIR,tail.prior_optimization);
+          program.prior=true;
+          stages.program='separate candidate';
+        }else{
+          program=recoverProgram(staticOK&&recoveryData?recoveryData:staticOK,primary,head.optimization,true,execution,dynamic);
+          stages.program='candidate';
+        }
+        if(interrupted){
+          staticProgram=program;
+          program=null;
+          stages.program='static candidate';
+        }
+      }catch(e){diagnostic('program recovery',null,e.message);}
     }
     if(tail.vm_evidence)diagnostic('separate VM evidence',null,'not joined to primary frames','INFERRED');
     if(head.event==='start'&&runtime==='luau'&&!tail.trace_ir&&!segments&&!indexIR&&!head.effects_only)
@@ -673,12 +936,81 @@ const Analysis=(()=>{
         type:issue?'CONFLICTING':b.origin==='static'?'STATIC':b.origin==='mixed'?'MIXED':
           text.startsWith('-- not observed')?'UNRESOLVED':'INFERRED'};
     })||[];
+    const operands=!invalidRun&&(execution||dynamic)?recordedOperands(execution||[],dynamic):null;
     const recorded=!invalidRun&&!render?observedResult(rows,execution,runtime):null;
-    return {run,runtime,linked,partial,stages,diagnostics,evidence,order,visits,detailOrder,sites,blocks,render,definitions,segments,indexIR,related,mapped,parts,priorParts,checks,observedResult:recorded,
+    // Missing keys and the final call are separate observations. The trace
+    // does not prove which read supplied a nil callee.
+    let failure=null;
+    if(!invalidRun&&tail.event==='error'){
+      const missing=[...new Set(list(tail.nil_reads).slice(0,48)
+        .filter(k=>typeof k==='string'&&k.length<=128&&!/[\r\n\u2028\u2029]/.test(k)))];
+      // The Lua 5.3 worker emits each missing library key as a separate
+      // event. Only accept the observer's bounded path grammar.
+      if(runtime==='lua53')for(const event of rows){
+        if(missing.length>=48)break;
+        if(event.event!=='nil_read'||typeof event.code!=='string'||event.code.length>96)continue;
+        const path=/^-- nil read: ((?:_G|table|math|debug|string|utf8|coroutine|bit32|os)\.[A-Za-z0-9_]{1,64})$/.exec(event.code)?.[1];
+        if(path&&!missing.includes(path))missing.push(path);
+      }
+      const last=list(tail.recent_ops).at(-1);
+      const callee=typeof last?.callee_type==='string'&&/^[a-z ]{1,32}$/.test(last.callee_type)&&
+        count(last.proto)&&count(last.pc)?{proto:last.proto,pc:last.pc,type:last.callee_type}:null;
+      // A compact run can have an archive from a separate worker. Only
+      // trust a site supplied by the frame that actually raised this error.
+      const raw=tail.failure_site;
+      let site=null;
+      if(runtime==='luau'&&raw&&count(raw.proto)&&raw.proto<1048576&&count(raw.pc)&&raw.pc<262144&&
+         count(raw.register)&&raw.register<255&&['call','index','assign'].includes(raw.operation)&&
+         (raw.operand==='nil'||raw.operand==='plain_table'&&raw.operation==='call')){
+        site={proto:raw.proto,pc:raw.pc,register:raw.register,operation:raw.operation,operand:raw.operand};
+        if(count(raw.definition_pc)&&raw.definition_pc<raw.pc&&
+           ['call_result','lookup','global','upvalue','new_table','nil_literal','move'].includes(raw.definition)){
+          site.definition=raw.definition;
+          site.definition_pc=raw.definition_pc;
+          if(raw.definition==='lookup'&&['plain_table','metatable','environment'].includes(raw.lookup_receiver))
+            site.lookup_receiver=raw.lookup_receiver;
+        }
+        const receiver=site.operand==='nil'&&site.lookup_receiver==='plain_table';
+        if(receiver&&['string','number','boolean','nil','vector','table','function','thread','buffer','userdata'].includes(raw.lookup_key))
+          site.lookup_key=raw.lookup_key;
+        if((site.operand==='plain_table'||receiver)&&count(raw.table_entries)&&raw.table_entries<=4096&&
+           count(raw.function_entries)&&raw.function_entries<=raw.table_entries){
+          site.table_entries=raw.table_entries;
+          site.function_entries=raw.function_entries;
+          if(count(raw.string_keys)&&count(raw.number_keys)&&raw.string_keys+raw.number_keys<=site.table_entries){
+            site.string_keys=raw.string_keys;
+            site.number_keys=raw.number_keys;
+          }
+        }
+        const ret=raw.returned_by;
+        if(site.operand==='plain_table'&&ret&&
+           ((site.definition==='call_result'&&(ret.copies===0||ret.copies===undefined))||
+            (site.definition==='move'&&count(ret.copies)&&ret.copies>0&&ret.copies<16))&&
+           count(ret.proto)&&ret.proto<1048576&&count(ret.pc)&&ret.pc<262144&&
+           count(ret.count)&&ret.count>0&&ret.count<=1048576){
+          site.returned_by={proto:ret.proto,pc:ret.pc,count:ret.count};
+          if(ret.copies)site.returned_by.copies=ret.copies;
+        }
+      }
+      const tableCall=(site?site.operand==='plain_table':callee?.type==='table'&&last.table_metatable===false)&&
+        typeof tail.code==='string'&&tail.code.endsWith('attempt to call a table value"');
+      const offline=tail.code==='-- error: "Network access is disabled"'&&
+        rows.some(r=>r.event==='blocked'&&typeof r.http_url==='string');
+      const approximate=tail.used_approximation===true;
+      if(missing.length||callee||site||offline||approximate)
+        failure={missing,callee,site,tableCall,offline,approximate};
+    }
+    let returnedTable;
+    if(failure?.tableCall&&failure.site&&primary&&typeof returnedTableProgram==='function'){
+      try{returnedTable=returnedTableProgram(primary,program||staticProgram,failure.site);}
+      catch{/* Optional module extraction cannot invalidate the original recovery. */}
+    }
+    return {run,runtime,linked,partial,stages,failure,returnedTable,diagnosis:invalidRun?null:explainFailure(tail,rows),diagnostics,evidence,operands,dynamic,order,visits,detailOrder,sites,blocks,render,program,staticProgram,localLimitProgram,loadedPrograms,definitions,segments,indexIR,related,mapped,parts,priorParts,checks,observedResult:recorded,
       status:tail.event,stop:tail.exploration?.stop,engine:head.engine_version||'unknown',
       conditions:list(tail.exploration?.primary?.conditions).slice(0,32),
       settings:{profile:head.profile,isolation:head.isolation,optimization:head.optimization,seed:head.replay_seed,
-        effects:head.effects_only,compact:head.compact,mode:head.capture_mode},
+        legacy53:head.legacy53===true,tableSeed:head.table_seed,strictServices:head.strict_services===true,
+        epoch:head.replay_epoch_ms,tickUs:head.replay_tick_us,effects:head.effects_only,compact:head.compact,mode:head.capture_mode},
       usage:{events:rows.length,steps:tail.observed_steps??tail.detail_trace?.steps,ms:head.elapsed_ms},
       counts:{total:tail.comparison_total??(sites.every(s=>s.total!=null)&&sites.length?sites.reduce((n,s)=>n+s.total,0):null),
         retained:order.length,limited:unscoped||sites.some(s=>s.sampled)},
@@ -694,15 +1026,33 @@ const Analysis=(()=>{
     let compatible=true;
     for(const [i,r] of runs.entries()){
       const header=reports[i][0],id=header?.run_id;
+      const baseHeader=reports[0][0],tail=reports[i].at(-1),baseTail=reports[0].at(-1);
+      const sameClock=r.settings.epoch===first.settings.epoch&&r.settings.tickUs===first.settings.tickUs&&
+        header?.replay_frame_hz===baseHeader?.replay_frame_hz;
+      const sameProfile=['executor','PlaceId','GameId','UserId','PlayerName','JobId'].every(
+        k=>r.settings.profile?.[k]===first.settings.profile?.[k])&&
+        ['studio_restricted_globals','local_source','client_startup','deferred_signals','replay_peers'].every(
+          k=>header?.[k]===baseHeader?.[k])&&r.settings.legacy53===first.settings.legacy53&&
+        r.settings.strictServices===first.settings.strictServices;
       const same=typeof r.source==='string'&&/^[a-f0-9]{64}$/.test(r.source)&&r.source===first.source&&
         r.runtime===first.runtime&&r.engine===first.engine&&r.settings.optimization===first.settings.optimization&&
-        r.settings.isolation===first.settings.isolation&&header.source_version===reports[0][0]?.source_version&&
+        sameClock&&sameProfile&&r.settings.isolation===first.settings.isolation&&header.source_version===reports[0][0]?.source_version&&
         (!context||r.linked)&&(!id||!ids.has(id));
       if(id)ids.add(id);
       compatible&&=same;
       r.changes=[];
       const here=reports[i].at(-1)?.ir_index,base=reports[0].at(-1)?.ir_index;
       if(here?.code!==base?.code||here?.visits!==base?.visits)r.changes.push('instruction index');
+      if(!sameClock)r.changes.push('replay clock');
+      if(!sameProfile)r.changes.push('guest profile');
+      if(tail?.code!==baseTail?.code)r.changes.push('terminal result');
+      const stopSite=t=>t?.failure_site||list(t?.frames)[0];
+      if(tail?.event==='error'&&baseTail?.event==='error'&&
+        ['proto','pc','register','operation','operand'].some(k=>stopSite(tail)?.[k]!==stopSite(baseTail)?.[k]))
+        r.changes.push('failure location');
+      if(JSON.stringify(r.diagnosis?.summary)!==JSON.stringify(first.diagnosis?.summary))
+        r.changes.push('failure trace');
+      if(r.settings.tableSeed!==first.settings.tableSeed)r.changes.push('table seed');
       if(!same)r.changes.push('independent identity');
       for(const [key,get] of Object.entries({status:x=>x.status,outputs:x=>x.outputs,
         regions:x=>Object.keys(x.blocks).filter(k=>x.blocks[k].visited),

@@ -2,6 +2,95 @@ import isolated
 
 
 class ExecutionCases:
+    def test_failed_vm_operations(self):
+        import json
+        src=b'''
+pcall(function(...) (...)[...]=nil end)
+pcall(function(...) return (...)() end)
+pcall(setfenv, print, {})
+local u=game:GetService("UserInputService")
+local get=u.GetPlatform
+pcall(function() get(u) end)
+'''
+        for compact in (False,True):
+            rc,raw=isolated.capture(src,local_source=True,optimize=compact,effects_only=compact,compact=compact)
+            self.assertEqual(rc,0)
+            errors=[r for r in map(json.loads,raw.splitlines()) if r['event']=='protected_error']
+            self.assertEqual([e.get('failed_operation') for e in errors],['write','vararg','environment','method'],errors)
+            self.assertEqual(errors[-1]['failed_call'],'userInputService:GetPlatform()')
+
+    def test_mutations_across_modes(self):
+        import json
+        for change,expected in [
+            ('local alias=t; alias[0]=NextValue','NextValue'),
+            ('rawset(t,0,NextValue)','NextValue'),
+            ('table.clear(t)',None),
+            ('local function get() return NextValue end; t[0]=get()','NextValue'),
+            ('t.key=NextValue; t[0]=t.key','NextValue')]:
+            for opt in (False,True):
+                with self.subTest(change=change,opt=opt):
+                    src='pcall(function() local t={};t[0]=OldValue;'+change+';t[0](1) end)'
+                    rc,raw=isolated.capture(src.encode(),optimize=opt,effects_only=opt,compact=opt)
+                    self.assertEqual(rc,0)
+                    row,=[r for r in map(json.loads,raw.splitlines()) if r['event']=='protected_error']
+                    self.assertEqual(row.get('nil_origins',[{}])[-1].get('key'),expected)
+
+    def test_late_origin_replay(self):
+        import json
+        src=b'''local n=0;for i=1,60000 do n+=i end
+pcall(function() local t={};t[0]=LateName;t[0](n) end)'''
+        rc,raw=isolated.collect(src,'logger-linux',replay_seed=7,replay_epoch_ms=1000,replay_tick_us=1000)
+        self.assertEqual(rc,0)
+        row,=[r for r in map(json.loads,raw.splitlines()) if r['event']=='protected_error']
+        self.assertTrue(row.get('origin_replayed'))
+        self.assertEqual(row['nil_origins'][-1]['key'],'LateName')
+
+    def test_slot_origin(self):
+        import json
+        src=b'''pcall(function()
+    local slots={}
+    slots[0]=MissingFirst
+    local v=MissingLast
+    slots[0]=v
+    local f=slots[0]
+    f("abc")
+end)'''
+        for opt in (False,True):
+            rc,out=isolated.capture(src,optimize=opt,effects_only=opt,compact=opt)
+            self.assertEqual(rc,0)
+            row,=[r for r in map(json.loads,out.splitlines()) if r['event']=='protected_error']
+            self.assertEqual([x['key'] for x in row['nil_origins']],['MissingFirst','MissingLast'])
+
+    def test_compact_caught_call(self):
+        import json
+        src=b'''pcall(function() MissingHandler("example", 7, false) end)
+pcall(error, "attempt to call a nil value")
+pcall(nil,"direct",42)
+pcall(function(...) MissingHandler(...) end, "dynamic", 2)'''
+        rc,out=isolated.capture(src,optimize=True,effects_only=True,compact=True)
+        self.assertEqual(rc,0)
+        first,fake,direct,last=[r for r in map(json.loads,out.splitlines()) if r["event"]=="protected_error"]
+        self.assertEqual(first['failed_call'],'MissingHandler("example", 7, false)')
+        self.assertEqual(first['protected_by'],'pcall')
+        self.assertNotIn('failed_call',fake)
+        self.assertEqual(fake['error_host'],'error')
+        self.assertEqual(direct['failed_call'],'pcall(nil, "direct", 42)')
+        self.assertIn('("dynamic", 2)',last['failed_call'])
+
+    def test_caught_call(self):
+        import json
+        src=b'''pcall(function() MissingHandler("example", 7, false) end)
+pcall(error, "attempt to call a nil value")
+pcall(function(...) MissingHandler(...) end, "dynamic", 2)'''
+        for opt in (False, True):
+            rc,out=isolated.capture(src,optimize=opt,effects_only=opt)
+            self.assertEqual(rc,0)
+            first,fake,last=[r for r in map(json.loads,out.splitlines()) if r["event"]=="protected_error"]
+            self.assertEqual(first.get("failed_call"),'MissingHandler("example", 7, false)')
+            self.assertNotIn("failed_call",fake)
+            self.assertEqual(last.get("argument_count"),2)
+            self.assertIn('("dynamic", 2)',last['failed_call'])
+
     def test_action_events(self):
         from pathlib import Path
         rc, out = isolated.capture(Path(__file__).with_name("action_events_test.luau").read_bytes())
@@ -508,11 +597,11 @@ while true do end"""
             self.assertEqual(end['numeric_store_changes'],2)
             self.assertTrue(0<end['last_numeric_store_change']<end['last_new_index']<5000)
 
-    def test_clean_early_handoff(self):
+    def test_shared_handoff(self):
         import json
         from unittest.mock import patch
         src=b'local n=0 for i=1,10000 do n+=i end print(n)'
-        with patch.object(isolated,"CLEAN_INITIAL_STEPS",1000):
+        with patch.object(isolated,"INITIAL_STEPS",1000):
             rc,out=isolated.collect(src,"logger-linux",clean=True,replay_seed=135)
             rows=list(map(json.loads,out.splitlines()))
             self.assertEqual(rc,0,out[-300:])
@@ -520,7 +609,11 @@ while true do end"""
             self.assertEqual(rows[0]["initial_steps"],1000)
             self.assertEqual(rows[0]["replay_seed"],135)
             self.assertEqual([x["code"] for x in rows if x["event"]=="output"],["print(50005000)"])
-            for text,clean in [(src,False),(b"print(1)",True)]:
+            rc,full=isolated.collect(src,"logger-linux",clean=False,replay_seed=135)
+            self.assertEqual(rc,0)
+            self.assertTrue(json.loads(full.splitlines()[0])["compact"])
+            self.assertEqual(isolated.summarize(rc,full),isolated.summarize(rc,out))
+            for text,clean in [(b"print(1)",False),(b"print(1)",True)]:
                 rc,out=isolated.collect(text,"logger-linux",clean=clean,replay_seed=135)
                 self.assertEqual(rc,0)
                 self.assertNotIn("compact_retry",json.loads(out.splitlines()[0]))

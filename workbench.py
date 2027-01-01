@@ -21,16 +21,16 @@ def report_page(path: Path, max_bytes: int) -> str:
     rows = read_stream(data, max_bytes)
     payload = json.dumps(rows, ensure_ascii=True, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
     return ('<!doctype html><meta charset="utf-8"><title>luaRE</title><style>'
-            + asset("workspace.css") + asset("report.css") + asset("analysis.css") + '</style>'
+            + asset("palette.css") + asset("workspace.css") + asset("report.css") + asset("analysis.css") + '</style>'
             + '<body data-view="luau" data-report-only><header id="filebar">'
-            + '<strong>luaRE</strong><button id="open">Open file</button><span>'
-            + escape(path.name) + '</span></header>' + asset("events.html")
+            + '<span id="wordmark">' + asset("mark.svg") + 'lua<b>RE</b></span><span id="filename">'
+            + escape(path.name) + '</span><button id="open">Open file</button></header>' + asset("events.html")
             + '<script type="application/json" id="report-data">' + payload + '</script>'
-            + '<script>' + asset("vm_flow.js") + "\n" + asset("trace_ir.js") + "\n" + asset("control.js") + "\n" + asset("execution.js") + "\n" + asset("analysis.js") + "\n" + asset("overview.js") + "\n" + asset("events.js") + '</script></body>')
+            + '<script>' + asset("vm_flow.js") + "\n" + asset("trace_ir.js") + "\n" + asset("lua53_ir.js") + "\n" + asset("control.js") + "\n" + asset("execution.js") + "\n" + asset("analysis.js") + "\n" + asset("overview.js") + "\n" + asset("events.js") + '</script></body>')
 
 
 def landing_page(message: str = "") -> str:
-    return (asset("home.html").replace("@STYLE@", asset("home.css"))
+    return (asset("home.html").replace("@STYLE@", asset("palette.css") + asset("home.css"))
             .replace("@VERSION@", VERSION)
             .replace("@DEMO@", "" if (UI / "telemetry.luau").is_file() else "hidden")
             .replace("@MARK@", asset("mark.svg")).replace("@MESSAGE@", escape(message)))
@@ -39,7 +39,7 @@ def landing_page(message: str = "") -> str:
 def loading_page(target: Path) -> str:
     heading = "Opening trace" if target.suffix.lower() in (".jsonl", ".ndjson") else "Analyzing target"
     return ('<!doctype html><meta charset="utf-8"><title>luaRE</title><style>'
-            + asset("home.css") + '</style><main class="loading">' + asset("mark.svg")
+            + asset("palette.css") + asset("home.css") + '</style><main class="loading">' + asset("mark.svg")
             + f'<h2>{heading}</h2><div>' + escape(target.name) + '</div><progress></progress></main>')
 
 
@@ -49,4 +49,4 @@ def enhance_workspace(page: str) -> str:
             .replace('<span id="brand">luaRE</span>', asset("toolbar.html").replace("@MARK@", asset("mark.svg")))
             .replace("<main>", asset("navigator.html") + "<main>", 1)
             .replace("</main>", asset("events.html") + "</main>", 1)
-            .replace("</script></body>", "\n" + asset("plugins.js") + "\n" + asset("workspace.js") + "\n" + asset("vm_flow.js") + "\n" + asset("trace_ir.js") + "\n" + asset("control.js") + "\n" + asset("execution.js") + "\n" + asset("analysis.js") + "\n" + asset("overview.js") + "\n" + asset("events.js") + "\n</script></body>"))
+            .replace("</script></body>", "\n" + asset("plugins.js") + "\n" + asset("workspace.js") + "\n" + asset("vm_flow.js") + "\n" + asset("trace_ir.js") + "\n" + asset("lua53_ir.js") + "\n" + asset("control.js") + "\n" + asset("execution.js") + "\n" + asset("analysis.js") + "\n" + asset("overview.js") + "\n" + asset("events.js") + "\n</script></body>"))

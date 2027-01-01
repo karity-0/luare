@@ -6,15 +6,15 @@
   let activeRun='';
   const type=el('event-type'), filter=el('event-query');
   const levels=el('code-levels');
-  let executionLevel='';
+  let executionLevel='', dynamicTrace=null;
   const expandDetail=document.createElement('button');
   expandDetail.id='expand-detail';
   expandDetail.hidden=true;
   levels.after(expandDetail);
-  let expanded=false;
+  let expanded=false,cleanExpanded=false;
   expandDetail.onclick=()=>{
-    expanded=!expanded;
-    executionLevel='';
+    if(readable){cleanExpanded=!cleanExpanded;readable=false;}
+    else{expanded=!expanded;executionLevel='';}
     render();
   };
   const reportOnly=document.body.hasAttribute('data-report-only');
@@ -228,6 +228,8 @@
       }
       if(!events[0]?.effects_only)showCalls('Retry',retry,retry?.steps);
       const compact=events[0]?.compact_retry;
+      if(!events[0]?.compact&&compact?.status==='error'&&typeof compact.reason==='string'&&compact.reason)
+        preview.append(label('pre','Compact retry · '+compact.reason.slice(0,160)));
       if(!events[0]?.compact)showCalls('Compact retry',compact,compact?.steps);
     }
     if(reportOnly){
@@ -235,7 +237,8 @@
       if(selectedEvent){
         // The terminal row can carry megabytes of nested IR. Those arrays
         // have dedicated views and remain available in the JSONL export.
-        const omit=new Set(['trace_ir','static_ir','vm_ir','vm_evidence','detail_trace','regions']);
+        const omit=new Set(['trace_ir','static_ir','lua53_ir','local_limit_plan','chunk_source',
+          'vm_ir','vm_evidence','detail_trace','regions']);
         const summary=JSON.stringify(selectedEvent,(key,value)=>omit.has(key)&&value?'[see trace views]':value,2);
         preview.append(label('pre',summary.length>16384?summary.slice(0,16384)+'?':summary));
       }
@@ -857,10 +860,11 @@
     }
     activity=rows.filter(r=>!(clean && r.event==='source_load' && r.compiled===true) && ((path||control) && decisionRow(r) || !detailEvents.has(r.event)) &&
       !(r.event==='read' && (r.cached_value===true || usedReads.has(r.seq)) && r.code.startsWith('do local _ = ')));
-    const blocks=level?executionBlocks(rows,level==="trace",expanded):output&&outputFlow?outputFlow.blocks:parts&&fragments?fragments.blocks:residual&&projection?projection.blocks:preview&&plan?plan.blocks:vm&&vmFlow?vmFlow.blocks:ir&&lifted?lifted.blocks:clean?readableTrace(activity,ranges,rows):control?recoveredFlow(activity,rows.at(-1)?.regions,ranges):outline?structuredRows(activity):null;
-    expandDetail.hidden=level!=='detailed'||!expanded&&!blocks?.some(b=>b.folded||b.text.includes(' repeated operations · steps '));
-    expandDetail.textContent=expanded?'Fold repeats':'Expand repeats';
-    expandDetail.setAttribute('aria-pressed',String(expanded));
+    const blocks=level==="dynamic"?dynamicTrace?.blocks.map(b=>({...b,row:rows.at(-1)})):level?executionBlocks(rows,level==="trace",expanded):output&&outputFlow?outputFlow.blocks:parts&&fragments?fragments.blocks:residual&&projection?projection.blocks:preview&&plan?plan.blocks:vm&&vmFlow?vmFlow.blocks:ir&&lifted?lifted.blocks:clean?readableTrace(activity,ranges,rows,false,cleanExpanded):control?recoveredFlow(activity,rows.at(-1)?.regions,ranges):outline?structuredRows(activity):null;
+    const showingAll=clean?cleanExpanded:expanded;
+    expandDetail.hidden=(!clean&&level!=='detailed')||!showingAll&&!blocks?.some(b=>b.folded||b.text.includes(' repeated operations · steps '));
+    expandDetail.textContent=showingAll?'Fold repeats':'Expand repeats';
+    expandDetail.setAttribute('aria-pressed',String(showingAll));
     if(blocks) activity=blocks.map(b=>b.row);
     offsets=[];
     let at=0;
@@ -1092,7 +1096,7 @@
     const control=type.value==='control';
     el('flow-toggle').setAttribute('aria-pressed',String(control));
     const clean=type.value==='clean';
-    const level=['detailed','trace'].includes(type.value)?type.value:'';
+    const level=['detailed','trace','dynamic'].includes(type.value)?type.value:'';
     for(const button of levels.children)
       button.setAttribute('aria-pressed',String(type.value===button.dataset.level));
     const ir=type.value==='decompiled';
@@ -1328,8 +1332,12 @@
     if(!Array.isArray(rows)||!rows.length||rows.length>20000||rows.some(r=>!r||typeof r.event!=='string'||typeof r.code!=='string'||!Number.isInteger(r.line))) throw Error('Expected 1–20,000 karity-logger events.');
     scope.remove();
     imported=external;
-    expanded=false;
+    expanded=cleanExpanded=false;
     const current=Overview.set(reports);
+    dynamicTrace=current?.dynamic;
+    const dynamicOption=type.querySelector('[value="dynamic"]');
+    dynamicOption.disabled=!dynamicTrace?.calls.length&&!dynamicTrace?.accesses.length;
+    dynamicOption.textContent='Calls & state'+(dynamicOption.disabled?'':' · '+dynamicTrace.retained+' calls · '+dynamicTrace.writes+' writes');
     linked=!reportOnly && !!current?.linked;
     stacks=indexStacks(rows);
     indexActivitySites(rows);
@@ -1400,10 +1408,14 @@
     }
     if(events.at(-1)?.event==='suspended') message=events.at(-1).main_returned===true?
       'Main returned · background tasks pending':'Main thread waiting';
+    if(events.at(-1)?.event==='suspended'&&events.at(-1).reason==='event budget')message+=' · Event budget reached';
     const blocked=events.filter(r=>r.event==='blocked').length;
     const loadSite=events.find(r=>r.event==='blocked'&&
       (['load','loadstring'].includes(r.operation)||r.code==='-- dynamic load blocked'));
-    if(loadSite) message='Dynamic load captured · '+message;
+    if(loadSite) message='Dynamic load captured · blocked · '+message;
+    const compiled=events.filter(r=>r.event==='source_load'&&r.compiled===true).length;
+    const failedLoads=events.filter(r=>r.event==='source_load'&&r.compiled===false).length;
+    if(compiled||failedLoads)message+=' · Local loads '+compiled+' compiled, '+failedLoads+' failed';
     if(blocked && (!loadSite || blocked>1)) message+=' · '+blocked+' blocked';
     const header=events[0];
     if(header.opaque_geometry===true){

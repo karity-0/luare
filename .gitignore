@@ -31,6 +31,8 @@ vendor/lua-5.3.6/src/lua
 vendor/lua-5.3.6/src/luac
 
 # Local investigations and release artifacts
+/docs/obfuscator-samples*.csv
+/docs/obfuscator-samples.md
 /LOGGER_API_COMPATIBILITY_AUDIT.md
 /LOGGER_API_EVIDENCE.zip
 /logger/logger-test.lua

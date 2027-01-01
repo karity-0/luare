@@ -1,8 +1,8 @@
 *{box-sizing:border-box}
 [hidden]{display:none!important}
-body{margin:0;background:var(--bg);color:#e2e8ef;font:13px var(--ui);--bar-h:50px}
+body{margin:0;background:var(--bg);color:var(--text);font:13px var(--ui);--bar-h:46px}
 #filebar{background:var(--surface)}
-#filebar strong{color:var(--accent)}
+#filebar #open{margin-left:auto;color:var(--accent)}
 #filebar span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #event-source pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:16px;font:13px/1.6 var(--mono)}
 .section-label{padding:0 16px;display:flex;align-items:center;height:56px;color:var(--muted)}

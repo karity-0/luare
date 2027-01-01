@@ -1,18 +1,21 @@
 """Linux-only batch checks. Never fall back to a host interpreter."""
 from pathlib import Path
+from contextvars import ContextVar
 import json, os, selectors, subprocess, sys, time, stat
 
 ROOT=Path(__file__).resolve().parent
 MIB=1024*1024
 MAX=10*MIB
-# Keep full instrumentation on short traces, but reserve the shared deadline
-# for the compact pass on compute-heavy Clean requests.
-CLEAN_INITIAL_STEPS=8_000_000
+# Presentation must never select a different VM or retry policy.
+INITIAL_STEPS=8_000_000
 READY=b'luaRE-isolated-v2\n'
 # Set once by the single-request CLI after worker verification. Every retry
 # must use the same chunk label, including compact and button traces.
 _script_path=None
 _profile=None
+_replay_clock=ContextVar('replay_clock',default=(None,None))
+_retain_chunks=ContextVar('retain_chunks',default=False)
+_strict_services=ContextVar('strict_services',default=False)
 
 _stubs=None
 
@@ -115,12 +118,30 @@ def await_isolation(selector, child, deadline):
     return True
 
 
-def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None, script_path=None, profile=None, stubs=None):
+def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump32=False, llp64=False, effects_only=False, deadline_cap=None, opaque_geometry=False, compact=False, float_angle=False, replay_seed=None, replay_epoch_ms=None, replay_tick_us=None, replay_frame_hz=None, replay_peers=None, replay_events=False, long_timers=False, retain_inputs=False, branch_window=False, infer_members=False, deferred_signals=False, client_startup=False, view_events=(), probe_arg=None, static_plan=False, local_source=False, pooled_retry=False, ui_choice=None, inspect_next_menu=False, input_after_ms=None, script_path=None, profile=None, stubs=None, compile_only=False, legacy53=False, table_seed=None, long_compute=False, retain_legacy_chunks=False, strict_services=False, studio_restricted_globals=False, detail_from=None, origin_from=None):
     if binary not in ('logger-linux','logger53-linux'):
         raise ValueError('Unknown isolated worker')
     if len(data)>MAX:
         raise ValueError('input limit')
     args=[ROOT/'.build'/binary,'trace','-','--json','--summary','--limit',str(limit)]
+    if origin_from is not None:
+        if binary!='logger-linux' or type(origin_from) is not int or not 1<=origin_from<=limit:
+            raise ValueError('Invalid origin window')
+        args.extend(('--origin-from',str(origin_from)))
+    if detail_from is not None:
+        if binary!='logger-linux' or type(detail_from) is not int or not 1<=detail_from<=limit:
+            raise ValueError('Invalid diagnostic window')
+        args.extend(('--detail-from',str(detail_from)))
+    if retain_legacy_chunks and (retain_legacy_chunks is not True or not legacy53):
+        raise ValueError('Chunk retention requires legacy Lua 5.3')
+    if legacy53:
+        if legacy53 is not True or binary!='logger53-linux' or compile_only or dump32 or llp64:
+            raise ValueError('Legacy API mode requires standalone Lua 5.3 with default widths')
+        args.append('--legacy53-retain' if retain_legacy_chunks else '--legacy53')
+    if compile_only:
+        if binary!='logger53-linux' or dump32 or llp64:
+            raise ValueError('Compile-only diagnostics require default Lua 5.3')
+        args.append('--compile-only')
     if stubs is None:stubs=_stubs
     if stubs is not None:
         if binary!='logger-linux':raise ValueError("Stubs require Luau")
@@ -138,16 +159,34 @@ def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump
             raise ValueError('Invalid Luau script path')
         args.extend(('--script-path',script_path))
     if ui_choice is not None:
-        if not local_source or type(ui_choice) is not int or not 0<ui_choice<2**31:
-            raise ValueError('invalid UI signal')
-        args.extend(('--ui-choice',str(ui_choice)))
+        choices=ui_choice if isinstance(ui_choice,(tuple,list)) else (ui_choice,)
+        if (not local_source or not 1<=len(choices)<=4
+                or any(type(i) is not int or not 0<i<2**31 for i in choices)):
+            raise ValueError('invalid UI signal sequence')
+        for signal in choices:
+            args.extend(('--ui-choice',str(signal)))
+    if input_after_ms is not None:
+        if (not replay_events or type(input_after_ms) is not int
+                or not 1<=input_after_ms<=3600000):
+            raise ValueError('Delayed input requires isolated replay and 1..3600000 ms')
+        args.extend(('--input-after-ms',str(input_after_ms)))
+    if inspect_next_menu:
+        if not local_source or ui_choice is None:
+            raise ValueError('next menu requires an input')
+        args.append('--inspect-next-menu')
     if pooled_retry:
         if not (compact and local_source and deadline_cap is not None):
             raise ValueError("pooled retry requires bounded compact source trace")
         args.append('--pooled-retry')
+    if studio_restricted_globals:
+        if studio_restricted_globals is not True or binary!='logger-linux' or local_source:
+            raise ValueError('Restricted Studio globals require Luau with local source loading disabled')
+        args.append('--studio-restricted-globals')
     if local_source:
         if binary!='logger-linux':raise ValueError('local source requires isolated Luau')
         args.append('--local-source')
+        if _retain_chunks.get() and not replay_events:
+            args.append('--retain-chunks')
     if static_plan:args.append('--static-plan')
     if probe_arg is not None:
         if binary!='logger-linux':raise ValueError('probe requires Luau')
@@ -165,6 +204,11 @@ def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump
     if deferred_signals:
         if binary!="logger-linux":raise ValueError("deferred signals require Luau")
         args.append("--deferred-signals")
+    strict_services=strict_services or _strict_services.get()
+    if strict_services:
+        if strict_services is not True or binary!='logger-linux' or not local_source or infer_members:
+            raise ValueError('Strict services require local Luau without member inference')
+        args.append('--strict-services')
     if infer_members:
         if binary!="logger-linux":raise ValueError("member inference requires Luau")
         args.append("--infer-members")
@@ -172,6 +216,36 @@ def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump
         if binary!='logger-linux' or type(replay_seed) is not int or not 0<=replay_seed<2**53:
             raise ValueError('invalid Luau replay seed')
         args.extend(('--replay-seed',str(replay_seed)))
+    if replay_epoch_ms is None and replay_tick_us is None:
+        replay_epoch_ms,replay_tick_us=_replay_clock.get()
+    if replay_peers is not None:
+        if not local_source or replay_epoch_ms is None or type(replay_peers) is not int or not 1<=replay_peers<=11:
+            raise ValueError('replay peers require local source, a fixed epoch and 1..11 peers')
+        args.extend(('--replay-peers',str(replay_peers)))
+    if replay_frame_hz is not None:
+        if replay_epoch_ms is None or type(replay_frame_hz) is not int or replay_frame_hz not in (30,60):
+            raise ValueError('replay frame rate requires a fixed epoch and 30 or 60 Hz')
+        args.extend(('--replay-frame-hz',str(replay_frame_hz)))
+    if replay_tick_us is not None:
+        if replay_epoch_ms is None or type(replay_tick_us) is not int or not 1<=replay_tick_us<=1000000:
+            raise ValueError('replay tick requires a fixed epoch and 1..1000000 microseconds')
+        args.extend(('--replay-tick-us',str(replay_tick_us)))
+    if replay_epoch_ms is not None:
+        if binary!='logger-linux' or type(replay_epoch_ms) is not int or not 0<=replay_epoch_ms<=253402300799999:
+            raise ValueError('invalid Luau replay epoch')
+        args.extend(('--replay-epoch-ms',str(replay_epoch_ms)))
+    if replay_events:
+        if not compact or not local_source or replay_epoch_ms is None:
+            raise ValueError('replay summary requires compact local source and a fixed epoch')
+        args.append('--replay-events')
+    if long_compute is not False:
+        if long_compute is not True or not (pooled_retry and replay_events):
+            raise ValueError('long compute requires pooled replay')
+        args.append('--long-compute')
+    if long_timers:
+        if not replay_events:
+            raise ValueError('long timers require replay summary')
+        args.append('--long-timers')
     if compact:
         if binary!='logger-linux' or not effects_only or not optimize:raise ValueError('invalid compact pass')
         args.append('--compact')
@@ -196,12 +270,16 @@ def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump
     if llp64 and binary=='logger53-linux':args.append('--llp64')
     if dump32 and binary=='logger53-linux':
         args.append('--dump32')
+    if table_seed is not None:
+        if binary!='logger53-linux' or type(table_seed) is not int or not 0<=table_seed<2**32:
+            raise ValueError('Table order requires Lua 5.3 and an unsigned 32-bit seed')
+        args.extend(('--table-seed',str(table_seed)))
     if optimize and binary=='logger-linux':
         args.append('--optimize')
     with subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                           close_fds=True,env={},cwd='/',start_new_session=True,bufsize=0) as child, selectors.DefaultSelector() as sel:
         try:
-            deadline=time.monotonic()+(26 if pooled_retry else 16)
+            deadline=time.monotonic()+(115 if long_compute else 26 if pooled_retry else 16)
             if deadline_cap is not None:deadline=min(deadline,deadline_cap)
             out=bytearray()
             sel.register(child.stdout,selectors.EVENT_READ)
@@ -239,6 +317,16 @@ def capture(data, *, limit=50000000, binary='logger-linux', optimize=False, dump
                 child.wait()
     if rc==125:
         raise RuntimeError('isolation unavailable')
+    if studio_restricted_globals and (not out or json.loads(out.partition(b'\n')[0]).get('studio_restricted_globals') is not True):
+        raise RuntimeError('Restricted Studio globals unavailable. Rebuild the isolated worker.')
+    if strict_services and (not out or json.loads(out.partition(b'\n')[0]).get('strict_services') is not True):
+        raise RuntimeError('Strict service lookup unavailable. Rebuild the isolated worker.')
+    if legacy53 and (not out or json.loads(out.partition(b'\n')[0]).get('legacy53') is not True):
+        raise RuntimeError('Legacy Lua 5.3 mode unavailable. Rebuild the isolated worker.')
+    if retain_legacy_chunks and json.loads(out.partition(b'\n')[0]).get('retain_chunks') is not True:
+        raise RuntimeError('Lua 5.3 source retention unavailable. Rebuild the isolated worker.')
+    if table_seed is not None and (not out or json.loads(out.partition(b'\n')[0]).get('table_seed')!=table_seed):
+        raise RuntimeError('Lua 5.3 table seed unavailable. Rebuild the isolated worker.')
     return rc,bytes(out)
 
 def verify(binary):
@@ -305,12 +393,25 @@ def summarize(rc,out):
     if not out or out.count(b'\n')>20000:
         return dict(exit=rc,status='invalid output')
     loads=0
+    compiled=failed=0
+    pending={}
+    retries={}
     first_child=None
     for line in out.split(b'\n'):
         if not line: continue
         r=json.loads(line)
         kind=r['event']
         counts[kind]=counts.get(kind,0)+1
+        if kind=='start':
+            for key in ('effects_retry','compact_retry','prior_compact_retry','detail_retry'):
+                trial=r.get(key)
+                if isinstance(trial,dict):
+                    retries[key]={k:trial[k] for k in ('status','reason','steps') if k in trial}
+        if kind=='source_load':
+            compiled+=r.get('compiled') is True
+            failed+=r.get('compiled') is False
+        if kind=='task_pending':
+            pending[r.get('task_thread',r.get('thread'))]=r.get('code','')[:160]
         if kind=='blocked' and (r.get('operation') in ('load','loadstring') or r.get('code')=='-- dynamic load blocked'):
             loads+=1
         if kind in ('task_error','callback_error') and first_child is None:
@@ -318,16 +419,29 @@ def summarize(rc,out):
             reason=r.get('code','')[:160]
         if kind in ('error','limit'):
             reason=r['code'][:160]
+        elif kind=='suspended':
+            reason=(r.get('reason') or pending.get(r.get('thread')) or r.get('code') or 'suspended')[:160]
     if rc<0 or kind not in ("error","return","limit","suspended"):kind="interrupted"
     # A return only terminates the entry thread. Caught pcall and
     # coroutine.resume failures are not unhandled background failures.
-    outcome='unresolved'
-    if loads:
-        outcome='dynamic_load'
-    elif kind=='return' and rc==0:
-        outcome='background_error' if first_child else 'returned'
+    # Keep the historical load milestone for retry selection. A blocked
+    # load never changes the terminal result or the child error count.
+    terminal=kind
+    if kind=='return' and rc==0:
+        terminal='background_error' if first_child else 'returned'
+    outcome='dynamic_load' if loads else terminal if terminal in ('returned','background_error') else 'unresolved'
     result=dict(exit=rc,status=kind,outcome=outcome,loads=loads,reason=reason,events=counts,
+                terminal=terminal,
+                blocked_loads=loads,compiled_loads=compiled,failed_loads=failed,
                 background_errors=counts.get('task_error',0)+counts.get('callback_error',0))
+    if retries:result['retries']=retries
+    if kind=='suspended' and r.get('thread') in pending:
+        result['waiting_for']=pending[r['thread']]
+    if counts and (detail:=r.get('detail_trace')):
+        covered,steps=detail.get('covered'),detail.get('steps')
+        if type(covered) is int and type(steps) is int and 0<=covered<=steps:
+            result['coverage']=dict(covered=covered,steps=steps,sampled=covered<steps,
+                                    clipped=bool(detail.get('clipped')))
     if first_child:
         result['first_background_error']=first_child
     return result
@@ -354,6 +468,250 @@ def with_header(raw,**meta):
     header.update(meta)
     updated=json.dumps(header,separators=(',',':')).encode()+sep+rest
     return updated if len(updated)<=16*MIB else raw
+
+def _failure_chain(tail):
+    """Walk only backward links from the failing instruction, never equal-value guesses."""
+    trace=tail.get('detail_trace') or {}
+    ops=trace.get('ops',[])
+    slots=trace.get('slots',{})
+    frames=tail.get('frames',[])
+    if not ops or not frames or trace.get('clipped'):return []
+    end=ops[-1]
+    # An indexed instruction can span two words. savedpc points after
+    # the auxiliary word whereas failure_site identifies the opcode.
+    site=tail.get('failure_site') or frames[0]
+    if (end[0]!=trace.get('steps') or end[2]!=tail.get('thread') or
+        end[4]!=site.get('proto') or end[5]!=site.get('pc') or
+        end[7] not in ('call','calc','read','write','bind')):return []
+
+    def slot(op):
+        return slots.get(str(op[0]),[None,'',0,0])
+    def value(arg,before):
+        if type(arg) is str:return arg
+        if type(arg) is int and 0<arg<before:
+            result=ops[arg-1][11]
+            if isinstance(result,list) and len(result)==1:return result[0]
+        return None
+
+    # A table address can be recycled and native writes can be invisible.
+    # Keep these edges explicitly separate from register definitions.
+    writes={}
+    candidates={}
+    transfers={}
+    last_move=None
+    for i,x in enumerate(ops,1):
+        if x[7]=='call':
+            last_move=None
+            if x[8]=='table.move' and x[11]==[] and len(x[9] or [])==5:
+                source,first,last,dest,_=x[9]
+                # A single element from a freshly packed return value.
+                # The destination argument is opaque, so a following read
+                # with the right index is a candidate, never a proven alias.
+                for _ in range(8):
+                    if type(source) is not int or not 0<source<i:break
+                    pack=ops[source-1]
+                    if pack[7:9]==['bind','move']:
+                        source=pack[9][0]
+                        continue
+                    if (pack[7:9]==['call','table.pack'] and len(pack[9] or [])==1
+                        and value(first,i)==value(last,i)=='1' and value(dest,i) is not None):
+                        last_move=(i,value(dest,i),value(pack[9][0],source))
+                    break
+        table=slot(x)[2]
+        if not table or x[7] not in ('read','write'):continue
+        args=x[9]
+        key=value(args[1],i)
+        if key is None or key.startswith('<'):continue
+        loc=(table,key)
+        if x[7]=='write':
+            writes[loc]=(i,value(args[2],i))
+            if last_move and key==last_move[1]:last_move=None
+        elif (last_move and key==last_move[1] and last_move[2] is not None
+              and not last_move[2].startswith('<') and x[11]==[last_move[2]]):
+            call=ops[last_move[0]-1]
+            if x[2:5]==call[2:5] and x[0]-call[0]<=64:
+                transfers[i]=last_move[0]
+        elif loc in writes:
+            origin,v=writes[loc]
+            if v is not None and not v.startswith('<') and x[11]==[v]:
+                candidates[i]=origin
+
+    from collections import deque
+    selected={}
+    pending=deque([len(ops)])
+    secondary=deque()
+    # Follow values before expanding the computation of array indices.
+    # A long index expression must not hide the actual failing operand.
+    while (pending or secondary) and len(selected)<42:
+        i=(pending or secondary).popleft()
+        if i in selected or not 1<=i<=len(ops):continue
+        x=ops[i-1]
+        reg,name,table,callee=slot(x)
+        args=x[9] or []
+        refs=[a if type(a) is int and 0<a<i else 0 for a in args]
+        node=dict(id=i,step=x[0],proto=x[4],pc=x[5],line=x[6],kind=x[7],op=x[8][:64],
+                  args=[(value(a,i) or '?')[:72] for a in args],refs=refs)
+        if reg is not None:node.update(register=reg,local=name)
+        if table:node['table']=table
+        if isinstance(x[11],list) and x[11]:node['value']=x[11][0][:72]
+        selected[i]=node
+        if callee and 0<callee<i and x[7]=='call':
+            node['callee']=callee
+            secondary.append(callee)
+        if i in candidates:
+            node['possible_write']=candidates[i]
+            pending.append(candidates[i])
+        if i in transfers:
+            node['possible_move']=transfers[i]
+            pending.append(transfers[i])
+        for j,r in enumerate(refs):
+            if not r:continue
+            low=x[7] in ('read','write') and j<2
+            (secondary if low else pending).append(r)
+    return list(selected.values())
+
+
+def _failure_options(head,deadline):
+    return dict(limit=head.get('step_limit',50000000),
+        replay_epoch_ms=head.get('replay_epoch_ms'),replay_tick_us=head.get('replay_tick_us'),
+        strict_services=bool(head.get('strict_services')),
+        replay_seed=head['replay_seed'],deadline_cap=deadline,local_source=bool(head.get('local_source')),
+        optimize=head.get('optimization')==1,compact=bool(head.get('compact')),
+        effects_only=bool(head.get('effects_only')),opaque_geometry=bool(head.get('opaque_geometry')),
+        float_angle=head.get('angle_sqrt')=='float32',pooled_retry=bool(head.get('pooled_retry')))
+
+
+def _profile_difference(data,head,tail,report,origin,deadline):
+    # A missing key elsewhere in the trace is not a reason to change profiles.
+    if (report.get('indirect') or report.get('evidence')!='matched replay'
+        or origin.get('op')!='global' or origin.get('value')!='nil'
+        or head.get('profile',{}).get('executor')!='plain'):return
+    name=next((n for n in ('getgenv','request','writefile','readfile','identifyexecutor')
+               if origin['args']==[json.dumps(n)]),None)
+    if not name:return
+    env=report['environment']=dict(api=name,profile='executor',outcome='unverified')
+    if time.monotonic()>=deadline:return
+    options=_failure_options(head,min(deadline,time.monotonic()+6))
+    profile=dict(head['profile'],executor='executor')
+    try:
+        rc,raw=capture(data,profile=profile,**options)
+        if not raw or rc not in (0,1,3):return
+        first=json.loads(raw.partition(b'\n')[0])
+        if (first.get('isolation')!='linux-seccomp-v1' or first.get('profile')!=profile or
+            any(first.get(k)!=head.get(k) for k in ('replay_seed','replay_epoch_ms','replay_tick_us',
+                'optimization','local_source','strict_services','compact','effects_only','script_path'))):return
+        end=json.loads(raw.rstrip(b'\n').rsplit(b'\n',1)[-1])
+        info=summarize(rc,raw)
+        env['blocked']=info['events'].get('blocked',0)
+        if rc==0 and end['event']=='return':
+            env['outcome']='background error' if info['background_errors'] else 'returned'
+        elif end['event']=='error':
+            env['outcome']='same failure' if all(end.get(k)==tail.get(k) for k in ('frames','code')) else 'different failure'
+        else:env['outcome']='incomplete'
+    except (TimeoutError,subprocess.TimeoutExpired,ValueError,KeyError,TypeError,RecursionError,OSError):
+        return
+
+
+def _replay_failure(data,head,tail,deadline):
+    steps=(tail.get('detail_trace') or {}).get('steps')
+    if not steps or not tail.get('frames') or head.get('replay_seed') is None:
+        return None,'no runtime location'
+    if time.monotonic()>=deadline:return None,'deadline'
+    # Reuse the controller's clock, profile, stubs and isolation. The focused
+    # trace stays private and can never replace the original event stream.
+    rc,raw=capture(data,detail_from=max(1,steps-49151),**_failure_options(head,deadline))
+    if rc!=1 or not raw:return None,'failure not repeated'
+    first=json.loads(raw.partition(b'\n')[0])
+    other=json.loads(raw.rstrip(b'\n').rsplit(b'\n',1)[-1])
+    if (first.get('isolation')!='linux-seccomp-v1' or
+        any(head.get(k)!=first.get(k) for k in ('profile','replay_seed','replay_epoch_ms','replay_tick_us',
+            'optimization','local_source','strict_services','compact','effects_only','script_path')) or
+        any(other.get(k)!=tail.get(k) for k in ('event','code','frames','thread','failure_site')) or
+        (other.get('detail_trace') or {}).get('steps')!=steps):
+        return None,'replay diverged'
+    return other,'matched replay'
+
+
+def diagnose_failure(data,binary,raw,deadline):
+    prefix,sep,last=raw.rstrip(b'\n').rpartition(b'\n')
+    if not sep:return raw
+    head=json.loads(raw.partition(b'\n')[0])
+    tail=json.loads(last)
+    event=tail.get('event')
+    if event not in ('error','limit','suspended','return'):return raw
+    msg=tail.get('code','')
+    category='unresolved'
+    if event=='return':
+        for line in prefix.splitlines():
+            if b'"event":"task_error"' in line or b'"event":"callback_error"' in line:
+                item=json.loads(line)
+                if item.get('event') in ('task_error','callback_error'):
+                    category='background'
+                    break
+        else:return raw
+    elif event!='error':category='waiting' if event=='suspended' else 'budget'
+    elif msg=='-- error: "Network access is disabled"' and b'"http_url":' in prefix:category='network'
+    elif 'attempt to index nil' in msg or 'attempt to index a nil' in msg:category='nil receiver'
+    elif 'attempt to call a nil' in msg:category='nil callee'
+    elif 'attempt to perform arithmetic' in msg and 'nil' in msg:category='nil arithmetic'
+    elif 'attempt to compare' in msg and 'nil' in msg:category='nil comparison'
+    elif msg=='-- error: "Cannot teleport to invalid place id. Aborting teleport."' and head.get('profile',{}).get('PlaceId')==0:
+        category='invalid place'
+    elif 'attempt to call a table' in msg:category='table call'
+    elif 'attempt to concatenate' in msg:category='concat types'
+    elif 'invalid argument' in msg or 'bad argument' in msg:category='argument'
+    report=dict(category=category,evidence='original',chain=[])
+    if category=='background':
+        report['background_event']=item['seq']
+    if event=='error' and binary=='logger-linux' and category!='network':
+        try:
+            replay,status=_replay_failure(data,head,tail,deadline)
+            report['replay']=status
+            if replay:
+                report['chain']=_failure_chain(replay)
+                if report['chain']:report['evidence']='matched replay'
+        except (TimeoutError,subprocess.TimeoutExpired,ValueError,KeyError,IndexError,TypeError,RecursionError,OSError):
+            report['replay']='unavailable'
+        if not report['chain']:
+            report['chain']=_failure_chain(tail)
+    chain=report['chain']
+    # Describe the first witnessed production of the offending value along
+    # the operand path, not the first equal scalar anywhere in the run.
+    if chain:
+        root=chain[0]
+        by_id={x['id']:x for x in chain}
+        index=None
+        if category=='nil receiver':index=0
+        if category in ('nil arithmetic','nil comparison'):
+            index=next((i for i,v in enumerate(root['args']) if v=='nil'),None)
+        if category=='argument':
+            import re
+            match=re.search(r'argument #(\d{1,2})\b',msg)
+            if match:index=int(match[1])-1
+        if category=='concat types':
+            index=next((i for i,v in enumerate(root['args']) if v=='<table>' and root['refs'][i]),None)
+        ref=root.get('callee') if category in ('nil callee','table call') else None
+        if index is not None and 0<=index<len(root['refs']):
+            ref=root['refs'][index]
+            report['operand']=index+1
+        while ref in by_id:
+            x=by_id[ref]
+            report['producer']=ref
+            if x['kind']=='read' and 'possible_write' in x:
+                write=by_id.get(x['possible_write'])
+                if not write or not write['refs'][2]:break
+                report['indirect']=True
+                ref=write['refs'][2]
+            elif x['op']=='move' and x['refs']:ref=x['refs'][0]
+            else:break
+        if category in ('nil receiver','nil callee') and report.get('producer'):
+            _profile_difference(data,head,tail,report,by_id[report['producer']],deadline)
+        report['truncated']=any(r and r not in by_id for node in chain
+            for r in [*node['refs'],node.get('callee'),node.get('possible_move'),node.get('possible_write')])
+    if not last.endswith(b'}'):return raw
+    result=prefix+sep+last[:-1]+b',"failure_diagnosis":'+json.dumps(report,separators=(',',':')).encode()+b'}\n'
+    return result if len(result)<=16*MIB else raw
+
 
 def retry_geometry(data,rc,raw,deadline,light):
     # A numerically estimated result can select a different execution path.
@@ -402,8 +760,8 @@ def retry_activity(raw):
             last["later_resumes"]=last.get("later_resumes",0)+1
     return dict(calls_after_error=count,last_call=last) if seen_error and last and count else {}
 
-def extends_observations(first, later):
-    """Require the same initial calls, writes and output before selecting a failed retry."""
+def extends_observations(first, later, *, allow_equal=False):
+    """Optimized failures need a new effect. Same-mode continuations can stop at an error."""
     def observed(raw):
         for line in raw.splitlines():
             if not line:
@@ -415,7 +773,7 @@ def extends_observations(first, later):
     for event in observed(first):
         if next(follow, None) != event:
             return False
-    return next(follow, None) is not None
+    return allow_equal or next(follow, None) is not None
 
 
 def useful_retry(first,other,summary,tail,*,partial=False,changed_math=False):
@@ -488,7 +846,9 @@ def retry_effects(data,rc,raw,deadline,*,clean=False):
     except (ValueError,TimeoutError,subprocess.TimeoutExpired,RecursionError,KeyError,TypeError):
         pass
     chosen=other if selected else raw
-    if selected and end.get('ir_windows'):
+    # A complete index can exist without window pages. Keep it separate
+    # when the faster retry finishes without a reconstructable archive.
+    if selected and (end.get('ir_windows') or (end.get('ir_index') and not tail.get('ir_index'))):
         chosen=attach_vm_evidence(chosen,raw)
     if not selected and retry.get('status')=='limit' and tail.get('vm_ir'):
         chosen=attach_vm_evidence(chosen,other)
@@ -517,10 +877,16 @@ def attach_vm_evidence(chosen, earlier):
     end=json.loads(last)
     if tape:end['vm_evidence']={'source':'separate worker','tape':tape}
     if windows:end['prior_windows']=windows
-    if archive:end['prior_index']=archive
+    if archive:
+        end['prior_index']=archive
+        # Keep the compilation mode with its own archive, even across retries.
+        mode=(before.get('prior_optimization') if before.get('prior_index') else
+              json.loads(earlier.partition(b'\n')[0]).get('optimization'))
+        if type(mode) is int and mode in (0,1,2):end['prior_optimization']=mode
     out=head+sep+json.dumps(end,separators=(',',':')).encode()+b'\n'
     if len(out)>16*MIB and archive:
         end.pop('prior_index')
+        end.pop('prior_optimization',None)
         end['prior_index_omitted']='report capacity'
         out=head+sep+json.dumps(end,separators=(',',':')).encode()+b'\n'
     return out if len(out)<=16*MIB else chosen
@@ -568,7 +934,8 @@ def run_compact(data,rc,raw,deadline,header,float_angle=False,*,clean=False):
             if (start.get('isolation')=='linux-seccomp-v1' and start.get('compact') is True
                 and start.get('optimization')==1 and start.get('effects_only') is True
                 and start.get('angle_sqrt')==('float32' if float_angle else None)):
-                info.update(status=result['status'],steps=tail.get('observed_steps'),reason=tail.get('reason','')[:80])
+                info.update(status=result['status'],steps=tail.get('observed_steps'),
+                            reason=(tail.get('reason') or result['reason'])[:160] if result['status']!='return' else '')
                 if result['status']=='limit':copy_depth(tail,info)
                 calls=tail.get('recent_builtins')
                 if result['status']=='limit' and isinstance(calls,list) and len(calls)<=16:
@@ -606,6 +973,20 @@ def clean_retry(data,rc,raw,deadline):
     attempt=head.get('compact_retry',{})
     # The worker has already used the final retry allocation.
     if attempt.get('pooled_retry'):return code,chosen
+    # If compact found an error or wait without new effects, spend the
+    # remaining retry on the original compiler to recover the actual site.
+    if (start.get('local_source') and end.get('reason')=='instruction budget'
+        and attempt.get('status') in ('error','suspended')):
+        try:
+            alt,other=capture(data,static_plan=True,local_source=True,deadline_cap=deadline,
+                              replay_seed=start.get('replay_seed'))
+            result=summarize(alt,other)
+            if (alt in (0,1) and result['status'] in ('return','error','suspended')
+                and extends_observations(raw,other,allow_equal=True)):
+                return alt,with_header(other,initial_steps=start['initial_steps'],compact_retry=attempt)
+            return code,with_header(chosen,detail_retry=dict(status=result['status'],reason=result.get('reason','')))
+        except (TimeoutError,subprocess.TimeoutExpired,ValueError,RecursionError):
+            return code,with_header(chosen,detail_retry=dict(status='interrupted'))
     if (attempt.get('status')=='limit' and attempt.get('reason')=='CPU budget'
         and deadline-time.monotonic()>=11):
         code,other=run_compact(data,rc,raw,deadline,start,clean=True)
@@ -617,11 +998,77 @@ def clean_retry(data,rc,raw,deadline):
     return code,other
 
 
-def collect(data, binary, *, replay_seed=None, clean=False, local_source=True, buttons=True):
-    rc,raw=_collect(data,binary,replay_seed=replay_seed,clean=clean,local_source=local_source)
-    if not buttons or binary!='logger-linux' or not local_source or b'"event":"ui_choices"' not in raw:
-        return rc,raw
-    return rc,explore_buttons(data,raw)
+def _clean_output(raw):
+    # Drop only the static plan after collection. Changing compiler or
+    # instrumentation settings here would change the path being displayed.
+    if b'"static_ir":' not in raw:return raw
+    prefix,sep,last=raw.rstrip(b'\n').rpartition(b'\n')
+    tail=json.loads(last)
+    if 'static_ir' not in tail:return raw
+    del tail['static_ir']
+    return prefix+sep+json.dumps(tail,ensure_ascii=False,separators=(',',':')).encode()+b'\n'
+
+def recover_late_origins(data,raw,deadline,**options):
+    """Add metadata only from an identical isolated execution prefix."""
+    if b'"failed_call":' not in raw or time.monotonic()>=deadline:return raw
+    lines=raw.splitlines(keepends=True)
+    head=json.loads(lines[0])
+    if head.get('isolation')!='linux-seccomp-v1' or head.get('replay_seed') is None:return raw
+    def missing(row):
+        return (row.get('failed_call') and row.get('call_pc') is not None and
+                not row.get('nil_origins') and row.get('error_step',0)>49152)
+    pending={i:row for i,line in enumerate(lines) if b'"failed_call":' in line
+             and missing(row:=json.loads(line))}
+    # Keep a bounded retry budget even for scripts that fail in a loop.
+    for _ in range(2):
+        if not pending or time.monotonic()+0.25>=deadline:break
+        step=next(iter(pending.values()))['error_step']
+        start=max(1,step-65535)
+        try:
+            params=_failure_options(head,deadline)
+            params.update(options)
+            _,other=capture(data,origin_from=start,**params)
+            if not other:break
+            trial=other.splitlines()
+            again=json.loads(trial[0])
+            if any(head.get(k)!=again.get(k) for k in ('isolation','script_path','profile','local_source',
+                    'replay_seed','replay_epoch_ms','replay_tick_us','optimization','compact','effects_only')):break
+            for i in range(1,min(len(trial),len(lines))):
+                original=pending.get(i) or json.loads(lines[i])
+                current=json.loads(trial[i])
+                if any(original.get(k)!=current.get(k) for k in ('event','seq','thread','code','signal',
+                           'call_pc','call_proto','error_step','stack_id','connection','callback_id')):break
+                if i in pending and current.get('nil_origins'):
+                    original.update(nil_origins=current['nil_origins'],origin_replayed=True)
+                    lines[i]=json.dumps(original,separators=(',',':')).encode()+b'\n'
+            pending={i:r for i,r in pending.items() if r['error_step']>step and not r.get('nil_origins')}
+        except (TimeoutError,ValueError,KeyError,RuntimeError,subprocess.TimeoutExpired,OSError):break
+    return b''.join(lines) if sum(map(len,lines))<=16*MIB else raw
+
+
+def collect(data, binary, *, replay_seed=None, replay_epoch_ms=None, replay_tick_us=None, clean=False, local_source=True, buttons=True, retain_chunks=False, strict_services=False):
+    # All retries and button trials inherit the caller's clock, scoped to
+    # this request even when other collections are running concurrently.
+    diagnostic_deadline=time.monotonic()+48
+    token=_replay_clock.set((replay_epoch_ms,replay_tick_us))
+    services=_strict_services.set(strict_services)
+    try:
+        retention=_retain_chunks.set(retain_chunks)
+        try:
+            rc,raw=_collect(data,binary,replay_seed=replay_seed,local_source=local_source)
+            if binary=='logger-linux' and local_source:
+                raw=recover_late_origins(data,raw,diagnostic_deadline,static_plan=True)
+            if raw and (rc in (1,3) or b'"event":"task_error"' in raw or
+                        b'"event":"callback_error"' in raw or b'"event":"suspended"' in raw):
+                raw=diagnose_failure(data,binary,raw,diagnostic_deadline)
+        finally:
+            _retain_chunks.reset(retention)
+        if buttons and binary=='logger-linux' and local_source and b'"event":"ui_choices"' in raw:
+            raw=explore_buttons(data,raw)
+        return rc,_clean_output(raw) if clean and binary=='logger-linux' else raw
+    finally:
+        _strict_services.reset(services)
+        _replay_clock.reset(token)
 
 
 def button_offer(raw):
@@ -637,7 +1084,7 @@ def button_offer(raw):
     return None,None
 
 
-def button_effects(raw,choice):
+def button_effects(raw,choice,skip_inputs=0):
     # Keep a bounded display projection. Never merge replay sequence numbers,
     # stacks, VM evidence or control flow into the unmodified primary path.
     entered=False
@@ -647,15 +1094,48 @@ def button_effects(raw,choice):
     last=None
     failure=None
     heap={}
+    fire=None
+    listeners={}
+    scheduled={}
+    stack_frames={}
+    listener_bytes=96*1024
+    listener_rows=512
     for line in raw.splitlines():
         row=json.loads(line)
         kind=row['event']
+        if 'frames' in row and 'stack_id' in row:
+            stack_frames[row['stack_id']]=row['frames']
         if kind=='ui_input':
+            if skip_inputs:
+                skip_inputs-=1
+                continue
             if row.get('signal')!=choice['signal']:return dict(status='mismatch')
             entered=True
             heap={k:row[k] for k in ('heap_before','heap_after') if k in row}
             continue
-        if not entered:continue
+        if not entered or kind=='ui_choices':continue
+        # The first Fire belongs to the simulated input. Other signals (for
+        # example a frame callback during task.wait) have different fire IDs.
+        if kind=='call' and row.get('action')=='Fire' and fire is None:
+            fire=row.get('fire')
+        if (kind=='callback_begin' and fire is not None and row.get('fire')==fire
+            and len(listeners)<16 and type(row.get('callback_thread')) is int):
+            thread=row['callback_thread']
+            listeners[thread]=dict(callback_id=row['callback_id'],connection=row['connection'],
+                                   thread=thread,status='pending',rows=[])
+            if type(row.get('observed_steps')) is int:listeners[thread]['start_step']=row['observed_steps']
+        thread=row.get('callback_thread',row.get('thread'))
+        listener=listeners.get(thread) or scheduled.get(thread)
+        if (listener and kind=='task_schedule' and len(scheduled)<48 and
+            type(row.get('task_thread')) is int and row['task_thread'] not in scheduled):
+            child=dict(thread=row['task_thread'],status='pending',rows=[])
+            scheduled[child['thread']]=child
+            listener.setdefault('tasks',[]).append(child)
+        if listener and listener['status']=='pending' and kind in ('callback_end','task_end','callback_error','task_error'):
+            listener['status']='error' if kind.endswith('_error') else 'returned'
+            start=listener.pop('start_step',None)
+            if type(start) is int and type(row.get('observed_steps')) is int and row['observed_steps']>=start:
+                listener['elapsed_steps']=row['observed_steps']-start
         if kind in ('callback_error','task_error') and failure is None:failure=kind
         last=kind
         if kind in ('step','branch_summary','line_summary','call_summary','condition','condition_limit',
@@ -669,15 +1149,38 @@ def button_effects(raw,choice):
         if kind=='return':code='-- entry '+code
         if kind in ('error','return','protected_error','callback_error','task_error'):
             code=code.replace('\r','\\r').replace('\n','\\n')
-        if clipped or len(effects)>=4096 or len(code.encode('utf8'))>remaining:
+        size=len(code.encode('utf8'))
+        # Reserve a bounded projection for the listener itself, even if a
+        # different thread fills the timeline before this one resumes.
+        if (listener and row.get('thread')==thread and kind not in ('callback_begin','callback_yield',
+                'callback_end','task_end') and not listener.get('clipped')):
+            item={k:row[k] for k in ('event','thread','seq','line','stack_id','frame_calls','recent_branch',
+                                    'stack_omitted','clipped','external','action','timed_out',
+                                    'failed_call','failed_operation','call_proto','call_pc','argument_count','error_host','protected_by',
+                                    'nil_origins','error_step','task_thread','callback_id','connection','params','vararg') if k in row}
+            item['code']=code
+            frames=stack_frames.get(row.get('stack_id'),[])
+            if len(frames)==1:item['listener_root']=True
+            if kind=='protected_error' and row.get('protected_by')=='pcall' and frames:
+                item['frames']=frames
+            cost=len(json.dumps(item,ensure_ascii=False).encode('utf8'))
+            if listener_rows and cost<=listener_bytes:
+                listener['rows'].append(item)
+                listener_bytes-=cost
+                listener_rows-=1
+            else:listener['clipped']=True
+        if clipped or len(effects)>=4096 or size>remaining:
             clipped=True
             continue
-        remaining-=len(code.encode('utf8'))
-        effects.append({k:row[k] for k in ('event','line','thread','stack_id','callback_id','external') if k in row})
+        remaining-=size
+        effects.append({k:row[k] for k in ('event','seq','line','thread','stack_id','callback_id',
+                         'callback_thread','connection','fire','action','external','recent_branch',
+                         'failed_call','failed_operation','call_proto','call_pc','argument_count','error_host','protected_by',
+                         'nil_origins','error_step','task_thread','params','vararg') if k in row})
         effects[-1]['code']=code
     if not entered or last not in ('return','suspended','error','limit'):return dict(status='interrupted')
     if last=='return' and failure:last=failure
-    return dict(status=last,rows=effects,clipped=clipped,**heap)
+    return dict(status=last,rows=effects,clipped=clipped,callbacks=list(listeners.values()),**heap)
 
 
 def explore_buttons(data,raw):
@@ -694,15 +1197,23 @@ def explore_buttons(data,raw):
     compact=head.get('compact') is True
     light=head.get('effects_only') is True
     deadline=time.monotonic()+26
+    # Preserve the click-only budget, reserve independent trials for
+    # distinct listener types even in compact traces.
     choices=offer['choices'][:2 if light else 6]
-    def replay(choice):
+    for item in offer['choices'][len(choices):]:
+        if len(choices)>=12:break
+        if item['event'] not in ('Activated','MouseButton1Click','Idled'):
+            choices.append(item)
+    def replay(choice,trail=(),expected=None):
         if deadline-time.monotonic()<0.25:return dict(status='deadline')
         try:
-            rc,other=capture(data,deadline_cap=deadline,local_source=True,ui_choice=choice['signal'],
+            sequence=(*trail,choice['signal'])
+            opts=dict(local_source=True,ui_choice=sequence,inspect_next_menu=len(sequence)<4,
                 replay_seed=head['replay_seed'],effects_only=light,compact=compact,
                 optimize=head.get('optimization')==1,pooled_retry=head.get('pooled_retry') is True,
                 float_angle=head.get('angle_sqrt')=='float32',opaque_geometry=head.get('opaque_geometry') is True,
                 limit=4000000000 if compact else 500000000 if light else 50000000)
+            rc,other=capture(data,deadline_cap=deadline,**opts)
             if not other or rc not in (0,1,3):return dict(status='interrupted')
             again,before=button_offer(other)
             if not again:
@@ -710,11 +1221,58 @@ def explore_buttons(data,raw):
                 return dict(status='not_reached',reason=stopped['code'][:100])
             if before!=prefix or again['phase']!=offer['phase'] or again['choices']!=offer['choices']:
                 return dict(status='mismatch')
-            return button_effects(other,choice)
+            other=recover_late_origins(data,other,deadline,**opts)
+            menus=[]
+            seen=[]
+            inputs=[]
+            for line in other.splitlines():
+                r=json.loads(line)
+                if r['event']=='ui_choices':
+                    menus.append(r['choices'])
+                    if len(menus)==len(sequence) and expected is not None and (
+                        seen!=expected or choice not in menus[-1]):return dict(status='mismatch')
+                if r['event']=='ui_input' and (not menus or len(menus)>len(sequence)
+                        or r.get('signal')!=sequence[len(menus)-1]):return dict(status='mismatch')
+                if r['event']=='ui_input':inputs.append(r['signal'])
+                if r['event'] in ('ui_input','call','write','output','blocked','source_load','protected_error','callback','task_schedule'):
+                    seen.append((r['event'],r['code'],r.get('thread'),r.get('connection'),r.get('callback_id')))
+                if len(menus)>len(sequence):break
+            if tuple(inputs)!=sequence:return dict(status='mismatch')
+            result=button_effects(other,choice,len(trail))
+            if len(menus)>len(sequence) and result['status']=='return':
+                # A changed label alone is not a new listener. Explicitly
+                # exercise the bounded drag sequence on existing signals.
+                new=[c for c in menus[-1] if not any(c['signal']==old['signal'] for menu in menus[:-1] for old in menu)]
+                phase=choice['event']
+                if phase=='InputBegan' and not trail and choice['name']!='userInputService':
+                    for event in ('InputChanged','InputEnded'):
+                        new.extend(c for c in menus[-1] if c['event']==event and c not in new)
+                elif phase=='InputChanged' and len(trail)==1:
+                    new.extend(c for c in menus[-1] if c['event']=='InputEnded' and c not in new)
+                if new:result['_next']=(new,seen)
+            return result
         except (ValueError,TimeoutError,RuntimeError,subprocess.TimeoutExpired,OSError,KeyError):
             return dict(status='interrupted')
     with ThreadPoolExecutor(max_workers=2) as pool:
-        paths=[dict(choice,**result) for choice,result in zip(choices,pool.map(replay,choices))]
+        # Thread-pool workers do not inherit the request clock or service policy.
+        from contextvars import copy_context
+        trials=[pool.submit(copy_context().run,replay,choice) for choice in choices]
+        paths=[dict(choice,**trial.result()) for choice,trial in zip(choices,trials)]
+        # Run siblings within the same two-worker limit. Consume results
+        # in menu order so scheduling cannot affect which paths get shown.
+        level=paths[:]
+        while level:
+            pending=[]
+            for path in level:
+                follow=path.pop('_next',None)
+                if not follow:continue
+                trail=(*path.get('via',[]),path['signal'])
+                for choice in follow[0]:
+                    if len(paths)+len(pending)>=min(16,len(choices)+6) or time.monotonic()+0.25>=deadline:break
+                    task=pool.submit(copy_context().run,replay,choice,trail,follow[1])
+                    pending.append((choice,trail,task))
+            level=[dict(choice,via=list(trail),**task.result()) for choice,trail,task in pending]
+            paths.extend(level)
     # Keep the primary timeline intact, including the original terminal
     # event. Reports and clients without a JS renderer use the text form.
     lines=raw.splitlines(keepends=True)
@@ -722,7 +1280,7 @@ def explore_buttons(data,raw):
     if not 0<=index<len(lines) or json.loads(lines[index])!=offer:return raw
     available=16*MIB-len(raw)+len(lines[index])
     while True:
-        offer.update(ui_paths=paths,ui_skipped=len(offer['choices'])-len(paths))
+        offer.update(ui_paths=paths,ui_skipped=len(offer['choices'])-sum('via' not in p for p in paths))
         offer['code']=button_code(offer)
         encoded=json.dumps(offer,separators=(',',':')).encode()+b'\n'
         if len(encoded)<=available:
@@ -736,7 +1294,8 @@ def button_code(offer):
     sections=[]
     for i,path in enumerate(offer['ui_paths'],1):
         label=json.dumps(path['label'],ensure_ascii=False).replace('\u2028',' ').replace('\u2029',' ')
-        summary=f"-- Simulated {path['name']}.{path['event']} · {label} · {path['status']}"
+        via=''.join(str(i)+' → ' for i in path.get('via',[]))
+        summary=f"-- Simulated {via}{path['name']}.{path['event']} · {label} · {path['status']}"
         rows=path.get('rows')
         if rows is None:
             sections.append(summary)
@@ -751,21 +1310,18 @@ def button_code(offer):
     return '\n\n'.join(sections)
 
 
-def _collect(data, binary, *, replay_seed=None, clean=False, local_source=True):
+def _collect(data, binary, *, replay_seed=None, local_source=True):
     """Retry only observed ABI-sensitive formats. Never join paths across runs."""
     deadline=time.monotonic()+30
     if binary=='logger-linux' and replay_seed is None:
         # Only the controller draws entropy. All workers in one analysis replay it.
         replay_seed=int.from_bytes(os.urandom(7),'little')>>3
-    if clean and binary=='logger-linux':
-        rc,raw=capture(data,binary=binary,replay_seed=replay_seed,limit=CLEAN_INITIAL_STEPS,local_source=local_source)
-    else:
-        kwargs = {'static_plan': True} if binary=='logger-linux' else {}
-        rc,raw=capture(data,binary=binary,replay_seed=replay_seed,
-                       local_source=local_source and binary=='logger-linux',**kwargs)
+    kwargs = dict(static_plan=True,limit=INITIAL_STEPS if local_source else 50_000_000) if binary=='logger-linux' else {}
+    rc,raw=capture(data,binary=binary,replay_seed=replay_seed,
+                   local_source=local_source and binary=='logger-linux',**kwargs)
     if binary=='logger-linux':
         if rc==1:return retry_geometry(data,rc,raw,deadline,False)
-        if clean:return clean_retry(data,rc,raw,deadline)
+        if local_source:return clean_retry(data,rc,raw,deadline)
         rc,raw=retry_effects(data,rc,raw,deadline)
         return retry_compact(data,rc,raw,deadline)
     if binary!='logger53-linux' or rc not in (0,1,3):return rc,raw
@@ -1133,6 +1689,26 @@ def explore(data, *, profile=None):
 
 
 if __name__=='__main__':
+    if '--legacy53-stdin' in sys.argv[1:]:
+        if sys.argv[1:]!=['--legacy53-stdin']:
+            sys.exit('Legacy Lua 5.3 requires a standalone stdin request')
+        import secrets
+        verify('logger53-linux')
+        rc,out=capture(sys.stdin.buffer.read(MAX+1),binary='logger53-linux',
+                       legacy53=True,table_seed=secrets.randbits(32),retain_legacy_chunks=True)
+        if rc not in (0,1,3) or not out:
+            sys.exit('Legacy Lua 5.3 worker interrupted')
+        sys.stdout.buffer.write(out)
+        sys.exit(rc)
+    if sys.argv[1:]==['--compile53-stdin']:
+        # A distinct entry point prevents older controllers from treating
+        # the diagnostic copy as a normal --stdin execution request.
+        verify('logger53-linux')
+        rc,out=capture(sys.stdin.buffer.read(MAX+1),binary='logger53-linux',compile_only=True)
+        if rc not in (0,1) or not out:
+            sys.exit('Compiler diagnostics unavailable')
+        sys.stdout.buffer.write(out)
+        sys.exit(rc)
     binary='logger53-linux' if '--lua53' in sys.argv[2:] else 'logger-linux'
     seed=None
     if '--replay-seed' in sys.argv[2:]:
@@ -1141,6 +1717,21 @@ if __name__=='__main__':
             not value[0].isascii() or not value[0].isdigit() or len(value[0])>16 or int(value[0])>=2**53):
             sys.exit('Invalid Luau replay seed')
         seed=int(value[0])
+    epoch=None
+    if '--replay-epoch-ms' in sys.argv[2:]:
+        value=sys.argv[sys.argv.index('--replay-epoch-ms',2)+1:][:1]
+        if (binary!='logger-linux' or sys.argv.count('--replay-epoch-ms')!=1 or not value or
+            not value[0].isascii() or not value[0].isdigit() or len(value[0])>15 or int(value[0])>253402300799999):
+            sys.exit('Invalid Luau replay epoch')
+        epoch=int(value[0])
+    tick=None
+    if '--replay-tick-us' in sys.argv[2:]:
+        value=sys.argv[sys.argv.index('--replay-tick-us',2)+1:][:1]
+        if (epoch is None or sys.argv.count('--replay-tick-us')!=1 or not value or
+            not value[0].isascii() or not value[0].isdigit() or len(value[0])>7 or
+            not 1<=int(value[0])<=1000000):
+            sys.exit('Invalid Luau replay tick')
+        tick=int(value[0])
     verify(binary)
     if '--http-stubs' in sys.argv[2:]:
         values=sys.argv[sys.argv.index('--http-stubs',2)+1:][:1]
@@ -1163,13 +1754,17 @@ if __name__=='__main__':
         values=sys.argv[sys.argv.index('--script-path',2)+1:][:1]
         if len(values)!=1 or sys.argv.count('--script-path')!=1:sys.exit('Invalid Luau script path')
         _script_path=values[0]
+    strict='--strict-services' in sys.argv[2:]
+    if strict and (sys.argv[1]!='--stdin' or binary!='logger-linux' or '--explore' in sys.argv):
+        sys.exit('Strict service lookup requires a local Luau trace')
     if sys.argv[1]=='--stdin':
         data=sys.stdin.buffer.read(MAX+1)
         if '--explore' in sys.argv:
-            if binary!='logger-linux' or seed is not None:sys.exit('Invalid exploration mode')
+            if binary!='logger-linux' or seed is not None or epoch is not None:sys.exit('Invalid exploration mode')
             rc,out=explore(data)
         else:
-            rc,out=collect(data,binary,replay_seed=seed,clean='--clean' in sys.argv[2:])
+            rc,out=collect(data,binary,replay_seed=seed,replay_epoch_ms=epoch,replay_tick_us=tick,strict_services=strict,
+                           clean='--clean' in sys.argv[2:],retain_chunks='--retain-chunks' in sys.argv[2:])
         if rc not in (0,1,3) or not out:
             sys.exit('Isolated worker interrupted')
         sys.stdout.buffer.write(out)
@@ -1184,7 +1779,7 @@ if __name__=='__main__':
         if not stat.S_ISREG(path.lstat().st_mode):continue
         try:
             with path.open('rb') as stream:
-                rc,out=collect(stream.read(MAX+1),binary,replay_seed=seed)
+                rc,out=collect(stream.read(MAX+1),binary,replay_seed=seed,replay_epoch_ms=epoch,replay_tick_us=tick)
                 result=summarize(rc,out)
                 if dest is not None:
                     (dest/(path.name+'.jsonl')).write_bytes(out)

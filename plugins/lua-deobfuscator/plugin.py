@@ -22,7 +22,48 @@ def transform(source: str, options: dict) -> tuple[str, dict]:
         return analyze_source(source,options)
 
 
-def analyze_source(source: str, options: dict) -> tuple[str,dict]:
+def source_outline(ctx, details):
+    # Work on the original syntax tree. Limit both traversal and copied text
+    # even when a single line or a nested function spans the whole file.
+    counts = {}
+    functions, excerpts = [], []
+    cursor = ctx.root.walk()
+    budget, remaining = 750_000, 32_768
+    while budget:
+        node = cursor.node
+        budget -= 1
+        kind = node.type
+        if kind in ('function_definition', 'function_declaration', 'if_statement',
+                    'for_statement', 'while_statement', 'repeat_statement',
+                    'function_call', 'return_statement') and not node.has_error:
+            counts[kind] = counts.get(kind, 0) + 1
+            if kind in ('function_definition', 'function_declaration'):
+                label = f'L{node.start_point.row + 1}  bytes [{node.start_byte}, {node.end_byte})'
+                if len(functions) < 512:
+                    functions.append(label)
+                size = node.end_byte - node.start_byte
+                if size <= min(1024, remaining) and len(excerpts) < 128:
+                    excerpts.append(label + '\n' + ctx.text(node))
+                    remaining -= size
+        if kind not in ('comment', 'string') and cursor.goto_first_child():
+            continue
+        while not cursor.goto_next_sibling():
+            if not cursor.goto_parent():
+                break
+        else:
+            continue
+        break
+    summary = [f'{name}  {n}' for name, n in sorted(counts.items())]
+    if not budget:
+        summary.append('Traversal limit reached. Counts are partial.')
+    if summary:
+        details["views"]["Source outline"] = '\n'.join(summary + functions)
+    if excerpts:
+        details["views"]["Function excerpts"] = '\n\n'.join(excerpts)
+        details["notes"].append("Original syntax excerpts only. Outer bindings may be required.")
+
+
+def analyze_source(source: str, options: dict, *, bounded=False) -> tuple[str,dict]:
     from static_structure import inspect_structure
     from integer_guards import attach as attach_guards
     from time import perf_counter
@@ -49,6 +90,18 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
                         StringUnescapePass, StringCharPass, ConcatFoldPass)
     from ts_utils import parse
     from static_pool import recover
+
+    # A multi-pass pipeline can allocate several full trees. In the isolated
+    # process reserve room for serialization and return an exact source map
+    # before the 256 MiB or CPU limit terminates the whole analysis.
+    if bounded:
+        original = parse(source)
+        if original.root.descendant_count > 200_000:
+            source_outline(original, details)
+            details["kind"] = "structure only"
+            details["notes"].append("Large syntax tree. Full rewriting skipped. Original retained.")
+            return finish(source)
+        del original
 
     result = source
     if options.get("constant_arrays", True):
@@ -93,6 +146,7 @@ def analyze_source(source: str, options: dict) -> tuple[str,dict]:
             details["views"]["Literal excerpts"]="\n".join(literals)
         details["notes"].append("Lua syntax unsupported. Original source retained.")
         details["kind"]="unparsed"
+        source_outline(parse(source), details)
         if options.get("structures",True):
             from static_fragments import fragments
             parts=fragments(source)

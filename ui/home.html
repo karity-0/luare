@@ -8,17 +8,17 @@
 <div id="message" role="alert">@MESSAGE@</div></section>
 <svg class="diagram" viewBox="0 0 500 400" aria-hidden="true">
 <g fill="none" stroke-width="1.6"><path stroke="#9b9aea" d="M250 73V116m-5-6 5 6 5-6"/>
-<path stroke="#75d5b8" d="M201 188v36q0 7-7 7h-74q-7 0-7 7v34m-5-6 5 6 5-6"/>
-<path stroke="#ee9f96" d="M299 188v36q0 7 7 7h74q7 0 7 7v34m-5-6 5 6 5-6"/></g>
-<rect x="135" y="24" width="230" height="49" rx="8" stroke="#525679"/><text x="250" y="54" fill="#b6b4ff">ƒ  classify(value)</text>
-<rect x="117" y="117" width="266" height="71" rx="8" stroke="#45505e"/>
-<text x="250" y="158"><tspan fill="#c6abff">if </tspan>value <tspan fill="#9eaef9">&gt;=</tspan> threshold <tspan fill="#c6abff">then</tspan></text>
-<circle cx="201" cy="188" r="4" fill="#75d5b8"/><circle cx="299" cy="188" r="4" fill="#ee9f96"/>
-<text x="146" y="218" fill="#75d5b8" font-size="12">true</text><text x="354" y="218" fill="#ee9f96" font-size="12">false</text>
-<rect x="15" y="273" width="196" height="62" rx="8" stroke="#3f645e"/>
-<rect x="289" y="273" width="196" height="62" rx="8" stroke="#60474f"/>
-<text x="113" y="309" fill="#c6abff">return <tspan fill="#89dcb8">"high"</tspan></text>
-<text x="387" y="309" fill="#c6abff">return <tspan fill="#89dcb8">"normal"</tspan></text></svg></main>
+<path stroke="var(--seen)" d="M201 188v36q0 7-7 7h-74q-7 0-7 7v34m-5-6 5 6 5-6"/>
+<path stroke="var(--red)" d="M299 188v36q0 7 7 7h74q7 0 7 7v34m-5-6 5 6 5-6"/></g>
+<rect x="135" y="24" width="230" height="49" rx="8"/><text x="250" y="54" fill="var(--accent)">ƒ  classify(value)</text>
+<rect x="117" y="117" width="266" height="71" rx="8"/>
+<text x="250" y="158"><tspan fill="var(--purple)">if </tspan>value <tspan fill="#9eaef9">&gt;=</tspan> threshold <tspan fill="var(--purple)">then</tspan></text>
+<circle cx="201" cy="188" r="4" fill="var(--seen)"/><circle cx="299" cy="188" r="4" fill="var(--red)"/>
+<text x="146" y="218" fill="var(--seen)" font-size="12">true</text><text x="354" y="218" fill="var(--red)" font-size="12">false</text>
+<rect x="15" y="273" width="196" height="62" rx="8"/>
+<rect x="289" y="273" width="196" height="62" rx="8"/>
+<text x="113" y="309" fill="var(--purple)">return <tspan fill="var(--seen)">"high"</tspan></text>
+<text x="387" y="309" fill="var(--purple)">return <tspan fill="var(--seen)">"normal"</tspan></text></svg></main>
 <footer><i></i>luaRE @VERSION@ · Static analysis on open</footer>
 <script>
 async function choose(demo) {

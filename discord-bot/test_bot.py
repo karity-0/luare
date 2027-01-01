@@ -118,7 +118,49 @@ print("ready")
         self.assertEqual(text.count('print("pressed")'),1)
         self.assertEqual(text.count('print("ready")'),1)
         self.assertIn('Simulated textButton.Activated',text)
-        self.assertIn('local function simulatedInput1()',text)
+        self.assertIn('local function onTextButtonActivated()',text)
+        self.assertLess(text.index('local function onTextButtonActivated()'),text.index('print("pressed")'))
+        self.assertLess(text.index('print("pressed")'),text.index(':Connect(onTextButtonActivated)'))
+
+    @unittest.skipUnless(os.getenv("TEST_LUARE_LOGGER") == "1", "requires native logger and WSL/Linux")
+    def test_frame_and_returned_method(self):
+        src=b'''
+local run=game:GetService("RunService")
+run.RenderStepped:Connect(function(dt) print("frame", dt>0) end)
+return {Close=function() print("closed") end}
+'''
+        text=run_job("trace","frame.lua",src,MIB,runtime="isolated-luau").files["trace.luau"].decode()
+        self.assertIn("local function onRunServiceRenderStepped(deltaTime)",text)
+        self.assertIn('print("frame", true)',text)
+        self.assertIn('print("closed")',text)
+        self.assertLess(text.index('print("closed")'),text.index(".Close = onResultClose"))
+
+    @unittest.skipUnless(os.getenv("TEST_LUARE_LOGGER") == "1", "requires native logger and WSL/Linux")
+    def test_ui_nested_task_and_second_click(self):
+        src=b"""
+local screen=Instance.new("ScreenGui",game:GetService("CoreGui"))
+local b=Instance.new("TextButton",screen)
+b.Text="Open"
+b.MouseEnter:Connect(function() print("hover") end)
+b.Activated:Connect(function()
+    local c=Instance.new("TextButton",screen)
+    c.Text="Next"
+    c.Activated:Connect(function() print("second") end)
+    task.defer(function()
+        print("child")
+        task.spawn(function() print("grandchild") end)
+    end)
+    task.wait(.03)
+    print("after")
+end)
+"""
+        text=run_job("trace","two.lua",src,MIB,runtime="isolated-luau").files["trace.luau"].decode()
+        for message in ("hover","second","child","grandchild","after"):
+            self.assertEqual(text.count('print("'+message+'")'),1,text)
+        self.assertIn('local function onTextButtonMouseEnter()',text)
+        self.assertIn('-- Simulated follow-up "Next"',text)
+        self.assertLess(text.index('local function deferTask'),text.index('print("child")'))
+        self.assertLess(text.index('local function spawnTask'),text.index('print("grandchild")'))
 
     @unittest.skipUnless(os.getenv("TEST_LUARE_LOGGER") == "1", "requires native logger and WSL/Linux")
     def test_local_source_clean(self):

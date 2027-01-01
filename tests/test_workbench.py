@@ -17,12 +17,111 @@ class WorkbenchTests(unittest.TestCase):
         self.addCleanup(self.app.close)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "example.luau"
+        # Windows runners may supply an 8.3 TEMP alias. The loader resolves
+        # the path before dispatching work and storing report paths.
+        self.path = Path(directory.name).resolve() / "example.luau"
         self.source = b'print("example")'
         self.digest = hashlib.sha256(self.source).hexdigest()
         self.path.write_bytes(self.source)
         self.api = DesktopApi(self.app)
         self.api._window = Mock()
+
+    @patch('luau_backend.collect_isolated',return_value={'exit':0})
+    def test_guest_trace_requires_an_explicit_isolated_run(self,collect):
+        self.app.load_target(self.path)
+        confirm=self.api._window.create_confirmation_dialog
+        confirm.return_value=False
+        self.assertIn('error',self.api.luau('trace',self.digest,False,'a','isolated-guest'))
+        self.assertIn('in-memory',confirm.call_args.args[1])
+        confirm.return_value=True
+        for action in ('explore','check'):
+            self.assertIn('error',self.api.luau(action,self.digest,False,'b','isolated-guest'))
+        collect.assert_not_called()
+        self.assertEqual(self.api.luau('trace',self.digest,False,'c','isolated-guest')['exit'],0)
+        self.assertEqual(collect.call_args.args,(self.source,'isolated-luau'))
+        self.assertEqual(collect.call_args.kwargs['profile'],{'executor':'executor'})
+        self.assertEqual(collect.call_args.kwargs['replay_tick_us'],1000)
+        self.assertTrue(collect.call_args.kwargs['retain_chunks'])
+        self.api.luau('trace',self.digest,False,'d','isolated-luau')
+        self.assertTrue(collect.call_args.kwargs['retain_chunks'])
+        self.assertNotIn('profile',collect.call_args.kwargs)
+        self.assertNotIn('replay_tick_us',collect.call_args.kwargs)
+        self.assertFalse(collect.call_args.kwargs['diagnose_locals'])
+        self.api.luau('trace',self.digest,False,'e','isolated-53')
+        self.assertTrue(collect.call_args.kwargs['diagnose_locals'])
+        self.assertFalse(collect.call_args.kwargs['retain_chunks'])
+        self.assertIn('without running',confirm.call_args.args[1])
+        self.api.luau('trace',self.digest,False,'f','isolated-luau-strict')
+        self.assertEqual(collect.call_args.args,(self.source,'isolated-luau-strict'))
+        self.assertTrue(collect.call_args.kwargs['retain_chunks'])
+        self.assertIn('local tree',confirm.call_args.args[1])
+
+    @patch('luau_backend.collect_isolated',return_value={'exit':0})
+    def test_legacy_trace_opt_in(self,collect):
+        self.app.load_target(self.path)
+        confirm=self.api._window.create_confirmation_dialog
+        mode='isolated-53-legacy'
+        confirm.return_value=False
+        self.assertIn('error',self.api.luau('trace',self.digest,False,'a',mode))
+        self.assertIn('text-only loadstring',confirm.call_args.args[1])
+        confirm.return_value=True
+        for action in ('check','explore'):
+            self.assertIn('error',self.api.luau(action,self.digest,False,'b',mode))
+        collect.assert_not_called()
+        self.assertEqual(self.api.luau('trace',self.digest,False,'c',mode)['exit'],0)
+        self.assertEqual(collect.call_args.args,(self.source,mode))
+        self.assertFalse(collect.call_args.kwargs['diagnose_locals'])
+        self.assertFalse(collect.call_args.kwargs['retain_chunks'])
+
+    @patch('luau_backend.capture')
+    def test_legacy_worker_requires_profile_confirmation(self,capture):
+        root=self.path.parent
+        (root/'.build').mkdir()
+        (root/'.build/logger53-linux').touch()
+        (root/'isolated.py').touch()
+        mode='isolated-53-legacy'
+        header=dict(event='start',isolation='linux-seccomp-v1',legacy53=True,table_seed=0)
+        with patch.object(luau_backend,'LOGGER_ROOT',root):
+            for option in ('clean','diagnose_locals','retain_chunks','explore','profile','replay_tick_us','script_path'):
+                with self.assertRaises(ValueError):
+                    luau_backend.collect_isolated(self.source,mode,**{option:True})
+            capture.assert_not_called()
+            for change in (dict(legacy53=False),dict(table_seed=True),dict(table_seed=2**32),dict(event='return')):
+                capture.return_value=dict(exit=0,events=[{**header,**change}])
+                with self.assertRaises(ValueError):
+                    luau_backend.collect_isolated(self.source,mode)
+            capture.return_value=dict(exit=0,events=[header,dict(event='return')])
+            with self.assertRaises(ValueError):
+                luau_backend.collect_isolated(self.source,'isolated-53')
+            self.assertEqual(capture.call_args.args[0][-2:],['--stdin','--lua53'])
+            luau_backend.collect_isolated(self.source,mode)
+            self.assertEqual(Path(capture.call_args.args[0][-2]).name,'isolated.py')
+            self.assertEqual(capture.call_args.args[0][-1],'--legacy53-stdin')
+            self.assertEqual(header['runtime'],'lua53')
+
+    @patch('luau_backend.capture')
+    def test_local_limit_diagnostic_preserves_original_failure(self,capture):
+        reason="input:201: too many local variables (limit is 200) in main function"
+        def failure():
+            return {'exit':1,'events':[{'event':'start'},{'event':'error','code':reason}]}
+        source=b'local x=1; '*201+b'print(x)'
+        header={'event':'start','compile_only':True,'isolation':'linux-seccomp-v1'}
+        capture.return_value={'exit':0,'events':[header,{'event':'check','lua53_ir':{'version':1}}]}
+        result=failure()
+        luau_backend._local_limit_plan(source,result,['python','isolated.py'],None,None)
+        self.assertEqual(capture.call_args.args[0],['python','isolated.py','--compile53-stdin'])
+        self.assertEqual(result['exit'],1)
+        self.assertEqual(len(result['events']),2)
+        tail=result['events'][-1]
+        self.assertEqual(tail.pop('local_limit_plan')['blocks'],[(201,1)])
+        self.assertEqual(result,failure())
+        header.pop('compile_only')
+        luau_backend._local_limit_plan(source,result,[],None,None)
+        self.assertEqual(result,failure())
+        capture.reset_mock()
+        luau_backend._local_limit_plan(source+b'local f=function() return x end',result,[],None,None)
+        capture.assert_not_called()
+        self.assertEqual(result,failure())
 
     def test_debugger_and_logger_use_open_snapshot(self):
         self.app.load_target(self.path)

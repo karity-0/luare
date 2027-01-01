@@ -54,7 +54,7 @@ assert(not ok)
             self.assertEqual([r['operation']for r in rows if r['event']=='blocked'],['HttpGet'])
             self.assertEqual([r['code']for r in rows if r['event']=='output'],['print(611)'])
         from unittest.mock import patch
-        with patch.object(isolated,'CLEAN_INITIAL_STEPS',50):
+        with patch.object(isolated,'INITIAL_STEPS',50):
             rc,raw=isolated.collect(b'local t=0;for i=1,200 do t+=i end;loadstring("print(718)")()',"logger-linux",clean=True)
         self.assertEqual(rc,0,raw[-500:])
         rows=list(map(json.loads,raw.splitlines()))

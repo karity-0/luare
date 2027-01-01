@@ -51,6 +51,9 @@ int binding(lua_State* L,int id,string_view k,const string& code){
         auto label=itemsDB[index].name;
         every=label=="Hz30"?2:label=="Hz15"?4:label=="Hz10"?6:label=="Hz5"?12:label=="Hz1"?60:1;
     }
+    // StepFrequency is expressed in Hz. Recompute its frame stride on
+    // slower replay clients, clamped to one delivery per virtual frame.
+    every=std::max(1,every*s.frameHz/60);
     if(s.frameBinds.size()>=2048)stop(s,"frame callback budget",L);
     auto known=s.refs.find(lua_topointer(L,fn));
     int callback=known==s.refs.end()?0:known->second;
@@ -75,7 +78,7 @@ int tick(lua_State* L);
 void request(lua_State* L,double until){
     auto& s=session(L);
     bool waiting=animation::waiting(s);
-    if(waiting)until=std::max(until,s.now+frameTime);
+    if(waiting)until=std::max(until,s.now+s.frameTime());
     bool active=waiting || !s.input.pending.empty();
     if(!active)for(const auto& pair:s.tracks){
         if(pair.second.order && !s.tree.at(pair.first).locked){active=true;break;}
@@ -92,11 +95,11 @@ void request(lua_State* L,double until){
     }
     if(!active)return;
     s.frameUntil=std::max(s.frameUntil,until);
-    if(s.framePending || s.now+frameTime>s.frameUntil+1e-9)return;
-    if(s.frameTicks>=8192)stop(s,"virtual frame budget",L);
+    if(s.framePending || s.now+s.frameTime()>s.frameUntil+1e-9)return;
+    if(s.frameTicks>=(s.longTimers?32768:8192))stop(s,"virtual frame budget",L);
     auto co=lua_newthread(L);
     lua_pushcfunction(co,tick,"RunService.Frame");
-    enqueue(L,{co,lua_ref(L,-1),false,s.now,{}},s.now+frameTime,true);
+    enqueue(L,{co,lua_ref(L,-1),false,s.now,{}},s.now+s.frameTime(),true);
     lua_pop(L,1);
     s.framePending=true;
 }
@@ -109,7 +112,7 @@ int tick(lua_State* L){
     std::stable_sort(bindings.begin(),bindings.end(),[](const auto& a,const auto& b){return a.priority<b.priority;});
     for(int phase=0;phase<7;phase++){
         for(auto& b:bindings)if(b.phase==phase && s.frameTicks%b.every==0 && s.connections.at(b.connection).active){
-            lua_pushnumber(L,frameTime*b.every);
+            lua_pushnumber(L,s.frameTime()*b.every);
             invokeListeners(L,++s.fires,-b.connection,1,lua_gettop(L),{b.connection});
             lua_pop(L,1);
         }
@@ -119,7 +122,7 @@ int tick(lua_State* L){
         int fire=++s.fires;
         int first=lua_gettop(L)+1;
         if(phase==4)lua_pushnumber(L,s.now);
-        lua_pushnumber(L,frameTime);
+        lua_pushnumber(L,s.frameTime());
         int count=phase==4?2:1;
         const auto listeners=s.ownedConnections[owner];
         deliverSignal(L,id,fire,count,first);

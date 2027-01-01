@@ -1,4 +1,4 @@
-// Isolated text-only Lua 5.3 batch observer. No package or IO library. Only selected time and debug queries.
+// Isolated text-only Lua 5.3 batch observer. No package or IO library.
 #include "isolation.h"
 #include <iostream>
 #include <string>
@@ -7,6 +7,8 @@
 #include <set>
 #include <ctime>
 #include <clocale>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
 extern "C" {
 extern unsigned logger_total53,logger_unindexed53;
@@ -17,6 +19,7 @@ const void* logger_env53=nullptr;
 #include "lauxlib.h"
 #include "lualib.h"
 #include "luare_env.h"
+#include "lstate.h"
 }
 
 // Keep valid UTF-8 byte sequences together across the JSONL boundary.
@@ -50,6 +53,93 @@ static std::string comparisonReport(){
     }
     return out+"]";
 }
+
+#include "replay53.inc"
+
+// Capture only compiler-owned instructions and scalar constants. Never
+// serialize closure addresses, stacks or a loadable binary chunk.
+struct Plan53 {
+    std::string data,locals;
+    int functions=0,sites=0,constants=0;
+    bool symbols=true;
+    // Preserve register lifetimes separately so oversize debug information
+    // never displaces the compiler plan. Non-source names (loop slots) still
+    // occupy a register, even when they cannot be emitted as identifiers.
+    void recordLocals(const Proto* p){
+        if(!symbols)return;
+        if(functions)locals+=',';
+        locals+='[';
+        for(int i=0;i<p->sizelocvars;i++){
+            const auto& v=p->locvars[i];
+            const auto n=tsslen(v.varname);
+            const char* s=getstr(v.varname);
+            const bool valid=n<=96&&strspn(s,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")==n;
+            if(i)locals+=',';
+            locals+="[\"";
+            if(valid)locals.append(s,n);
+            locals+="\","+std::to_string(v.startpc)+","+std::to_string(v.endpc)+"]";
+            if(locals.size()>512*1024){symbols=false;locals.clear();return;}
+        }
+        locals+=']';
+    }
+    static constexpr size_t capacity=3*1024*1024;
+    bool append(const Proto* p,int depth){
+        using std::to_string;
+        if(depth>=32||functions>=1024||(sites+=p->sizecode)>120000||
+           (constants+=p->sizek)>100000||p->sizelineinfo!=p->sizecode)return false;
+        recordLocals(p);
+        if(functions++)data+=',';
+        data+="["+to_string(p->numparams)+","+to_string(p->is_vararg)+","+
+            to_string(p->maxstacksize)+","+to_string(p->linedefined)+","+to_string(p->sizep)+",[";
+        for(int i=0;i<p->sizeupvalues;i++){
+            if(i)data+=',';
+            data+=to_string(p->upvalues[i].instack*256+p->upvalues[i].idx);
+        }
+        data+="],[";
+        for(int i=0;i<p->sizek;i++){
+            if(i)data+=',';
+            const TValue* k=p->k+i;
+            if(ttisnil(k))data+="null";
+            else if(ttisboolean(k))data+=bvalue(k)?"true":"false";
+            else if(ttisinteger(k))data+="\"i"+to_string(ivalue(k))+"\"";
+            else if(ttisfloat(k)){
+                char num[48];
+                if(!std::isfinite(fltvalue(k)))return false;
+                std::snprintf(num,sizeof(num),"%.17g",fltvalue(k));
+                data+="\"f";data+=num;data+='"';
+            }else if(ttisstring(k)){
+                const auto* s=tsvalue(k);
+                if(data.size()>capacity||tsslen(s)>(capacity-data.size())/2)return false;
+                constexpr char hex[]="0123456789abcdef";
+                data+="\"s";
+                for(size_t j=0;j<tsslen(s);j++){
+                    auto c=static_cast<unsigned char>(getstr(s)[j]);
+                    data+=hex[c>>4];data+=hex[c&15];
+                }
+                data+='"';
+            }else return false;
+            if(data.size()>capacity)return false;
+        }
+        data+="],[";
+        for(int i=0;i<p->sizecode;i++){
+            if(i)data+=',';
+            data+=to_string(p->code[i])+","+to_string(p->lineinfo[i]);
+            if(data.size()>capacity)return false;
+        }
+        data+="]]";
+        for(int i=0;i<p->sizep;i++)if(!append(p->p[i],depth+1))return false;
+        return true;
+    }
+    std::string capture(lua_State* L){
+        if(!append(clLvalue(L->top-1)->p,0))return ",\"lua53_ir_omitted\":true";
+        if(symbols&&data.size()+locals.size()+32<=capacity){
+            data+="],\"locals\":["+locals;
+            syntax53.prepare(L);
+        }
+        return ",\"lua53_ir\":{\"version\":1,\"functions\":["+data+"]}";
+    }
+};
+
 static unsigned seq=0;
 static_assert(LUA_EXTRASPACE>=sizeof(unsigned),"thread identifier");
 extern "C" void logger_thread(lua_State* L){
@@ -122,9 +212,8 @@ extern "C" int logger_pack_width(lua_State* L,int isLong){
     return width;
 }
 extern "C" void logger_dump(lua_State* L){
-    static bool seen=false;
-    if(seen)return;
-    seen=true;
+    if(syntax53.dumped)return;
+    syntax53.dumped=true;
     const char* msg=observer_dump_width==4?"-- string.dump (32-bit)":"-- string.dump (64-bit)";
     event(L,"dump",msg,strlen(msg));
 }
@@ -180,17 +269,20 @@ static int sink(lua_State* L){
     return 0;
 }
 // Bounded plain-text inspection. Never call an input reader or compile a chunk.
-static std::string preview53(const char* p,size_t size){
+static bool retainLegacyChunks=false;
+static std::string preview53(const char* p,size_t size,bool compiled=false){
     static size_t budget=1048576;
-    const size_t n=size>8192?8192:size;
+    const bool full=retainLegacyChunks && compiled && size<=256*1024 && size<=budget;
+    const size_t n=full || size<=8192 ? size : 8192;
     std::string info=",\"source_bytes\":"+std::to_string(size);
     if(budget<2)return info+",\"preview_omitted\":true";
     std::string text="\"";
     bool escaped=false;
     for(size_t i=0;i<n;){
         unsigned char c=p[i];
-        if(c=='\r' && i+1<n && p[i+1]=='\n'){++i;c='\n';}
-        if(c=='\n')text+="\\n";
+        if(!full && c=='\r' && i+1<n && p[i+1]=='\n'){++i;c='\n';}
+        if(full && c=='\r')text+="\\r";
+        else if(c=='\n')text+="\\n";
         else if(c=='\t')text+="\\t";
         else if(c=='"' || c=='\\'){text+='\\';text+=char(c);}
         else if(c>=32 && c<127)text+=char(c);
@@ -205,11 +297,15 @@ static std::string preview53(const char* p,size_t size){
         ++i;
     }
     text+='"';
+    if(full && (escaped || text.size()>budget))return preview53(p,size);
     if(text.size()>budget)return info+",\"preview_omitted\":true";
     budget-=text.size();
+    if(full)return info+",\"chunk_source\":"+text;
     return info+",\"preview_bytes\":"+std::to_string(n)+",\"preview\":"+text+
            (escaped?",\"preview_escaped\":true":"");
 }
+#include "legacy53.inc"
+
 static int blocked(lua_State* L){
     const char* op=lua_tostring(L,lua_upvalueindex(1));
     bool isLoad=!strcmp(op,"load");
@@ -288,8 +384,29 @@ extern "C" void logger_step(lua_State* L){
     if(!remaining--){event(L,"limit","-- instruction limit",20,-1,comparisonReport());std::_Exit(3);}
 }
 
+static bool fixedTableSeed=false;
+static unsigned tableSeed=0;
+extern "C" int logger_table_seed53(unsigned* out){
+    if(!fixedTableSeed)return 0;
+    *out=tableSeed;
+    return 1;
+}
+
 int main(int argc,char** argv){
-    if(argc==8 && std::strcmp(argv[7],"--dump32")==0){
+    if(argc>=9 && std::strcmp(argv[argc-2],"--table-seed")==0){
+        const char* value=argv[argc-1];
+        const char* end=value+std::strlen(value);
+        auto parsed=std::from_chars(value,end,tableSeed);
+        if(parsed.ec!=std::errc()||parsed.ptr!=end)return 2;
+        fixedTableSeed=true;
+        argc-=2;
+    }
+    const bool compileOnly=argc==8 && std::strcmp(argv[7],"--compile-only")==0;
+    retainLegacyChunks=argc==8 && std::strcmp(argv[7],"--legacy53-retain")==0;
+    const bool legacy=retainLegacyChunks || (argc==8 && std::strcmp(argv[7],"--legacy53")==0);
+    if(compileOnly||legacy){
+        --argc;
+    }else if(argc==8 && std::strcmp(argv[7],"--dump32")==0){
         observer_dump_width=longWidth=4;
         --argc;
     }else if(argc==8 && std::strcmp(argv[7],"--llp64")==0){
@@ -302,6 +419,7 @@ int main(int argc,char** argv){
         if(!n || n>remaining || *end)return 2;
         remaining=unsigned(n);
     }else return 2;
+    if(legacy && !prepareGuest53())return 125;
     if(!isolateLogger())return 125;
     constexpr size_t maxSource = 10 * 1024 * 1024;
     std::string data(maxSource+1,'\0');
@@ -350,16 +468,32 @@ int main(int argc,char** argv){
     // Standalone globals are an ordinary table. The observer lives in
     // the VM and is independent of guest metatable changes.
     lua_pushnil(L);lua_setmetatable(L,1);
+    if(legacy)installGuest53(L);
     logger_env53=lua_topointer(L,1);
     const char* header=observer_dump_width==4?"-- Lua 5.3 (32-bit dump)":"-- Lua 5.3 (64-bit dump)";
-    event(L,"start",header,strlen(header));
+    std::string options=compileOnly?",\"compile_only\":true":legacy?",\"legacy53\":true":"";
+    if(retainLegacyChunks)options+=",\"retain_chunks\":true";
+    if(fixedTableSeed)options+=",\"table_seed\":"+std::to_string(tableSeed);
+    event(L,"start",header,strlen(header),-1,options);
     for(size_t i=0;i<sizeof(libraries)/sizeof(*libraries);i++){
         lua_getfield(L,1,libraries[i]);
         observed[i]=lua_topointer(L,-1);
         luaL_ref(L,LUA_REGISTRYINDEX);
     }
+    syntax53.recording=true;
+    if(compileOnly)syntax53.textLimit=maxSource;
     int rc=luaL_loadbufferx(L,data.data(),data.size(),"=input","t");
+    std::string plan;
     if(!rc){
+        plan=Plan53{}.capture(L);
+        syntax53.finish();
+        if(compileOnly){
+            // A rewritten diagnostic copy must never reach lua_pcall.
+            syntax53.attach(plan,true);
+            const char* message="-- compiled without execution";
+            event(L,"check",message,strlen(message),-1,plan);
+            return 0;
+        }
         lua_pushvalue(L,1);lua_setupvalue(L,2,1);
         lua_pushcfunction(L,onFailure);
         lua_insert(L,2);
@@ -367,12 +501,13 @@ int main(int argc,char** argv){
         // The guest has completed. Formatting must not dispatch a guest hook.
         lua_sethook(L,nullptr,0,0);
         lua_remove(L,2);
+        syntax53.attach(plan);
     }
     if(rc){
         size_t n=0;
         auto msg=lua_tolstring(L,-1,&n);
         auto type=luaL_typename(L,-1);
-        event(L,"error",msg?msg:type,msg?n:strlen(type),-1,comparisonReport());
+        event(L,"error",msg?msg:type,msg?n:strlen(type),-1,comparisonReport()+plan);
     }else{
         int n=lua_gettop(L)-1;
         auto extra=comparisonReport()+",\"return_count\":"+std::to_string(n)+",\"return_types\":[";
@@ -393,7 +528,7 @@ int main(int argc,char** argv){
                 if(size>4096){end="-- large return omitted";size=strlen(end);}
             }else{end="-- result unavailable";size=strlen(end);}
         }
-        event(L,"return",end,size,-1,extra);
+        event(L,"return",end,size,-1,extra+plan);
     }
     return rc?1:0;
 }

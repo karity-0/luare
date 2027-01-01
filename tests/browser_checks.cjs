@@ -7,19 +7,74 @@ const {chromium}=require('playwright-core'), assert=require('assert');
  try {
  const p=await browser.newPage({viewport:{width:1280,height:800}}),errors=[];
  p.setDefaultTimeout(9000);
- p.on('pageerror',e=>errors.push(e.message));
+ p.on('pageerror',e=>{errors.push(e.message);console.error(e.stack||e.message);});
  await p.goto('http://127.0.0.1:'+process.argv[2]+'/');
  const scenario=process.argv[3];
- if(scenario==='logger'){
+ if(scenario==='local-limit'){
+   await p.click('#logger-tab');
+   const ir={version:1,functions:[[0,1,2,0,0,[256],['i6'],[1,1,38+(2<<23),1]]]};
+   const events=[
+     {event:'start',runtime:'lua53',seq:1,line:-1,code:'-- Lua 5.3'},
+     {event:'error',seq:2,line:-1,code:'input:201: too many local variables (limit is 200) in main function',
+      local_limit_plan:{blocks:[[201,1]],commentOnlyBranches:2,trailingErrorLine:202,ir}}];
+   await p.setInputFiles('#event-file',{name:'diagnostic.jsonl',mimeType:'application/json',
+     buffer:Buffer.from(events.map(x=>JSON.stringify(x)).join('\n'))});
+   await p.click('#analysis-open');
+   const box=p.locator('.recovery').filter({hasText:'diagnostic copy only'});
+   await box.locator('summary').click();
+   assert.match(await box.locator('pre').textContent(),/r0 = 6/);
+   assert.match(await box.innerText(),/201 local bindings mapped to 1 slot\b/);
+   assert.match(await box.innerText(),/never run/);
+   assert.match(await box.innerText(),/2 conditional branches contain only comments/);
+   assert.match(await box.innerText(),/call named error on input line 202/);
+   assert.equal(await box.getByRole('button',{name:'Copy diagnostic code'}).count(),1);
+   assert.equal(await p.locator('.recovery:has-text("Lua 5.3 · static candidate")').count(),0);
+   assert.deepEqual(errors,[]);
+   return;
+ }else if(scenario==='loaded-source'||scenario==='loaded-legacy'){
+   await p.click('#logger-tab');
+   const legacy=scenario==='loaded-legacy';
+   const label=legacy?'Loaded Lua 5.3 chunk':'Loaded Luau chunk';
+   const text='--'+'한'.repeat(4000)+'\r\nreturn "<img id=guest_node>"';
+   const events=[
+     {event:'start',runtime:legacy?'lua53':'luau',legacy53:legacy,seq:1,line:-1,code:'-- start',retain_chunks:true},
+     {event:'source_load',seq:2,line:1,operation:'loadstring',compiled:true,code:'-- loadstring',
+       ...(legacy?{}:{entry_proto:1,prototype_count:1}),chunk_source:text,source_bytes:Buffer.byteLength(text)},
+     {event:'return',seq:3,line:2,code:'return 1'}];
+   await p.setInputFiles('#event-file',{name:'chunk.jsonl',mimeType:'application/json',
+     buffer:Buffer.from(events.map(x=>JSON.stringify(x)).join('\n'))});
+   await p.click('#analysis-open');
+   const box=p.locator('.recovery').filter({hasText:'Compiled by loadstring'});
+   await box.getByLabel(label).selectOption({index:1});
+   assert((await box.innerText()).includes(label+' · captured source'));
+   assert(!(await box.innerText()).includes('undefined'));
+   await box.locator('summary').click();
+   assert.equal(await box.locator('pre').textContent(),text);
+   assert.equal(await p.locator('#guest_node').count(),0);
+   await box.getByLabel(label).selectOption({index:0});
+   assert.equal(await box.locator('pre').count(),0);
+   assert.deepEqual(errors,[]);
+   return;
+ }else if(scenario==='logger'){
    assert.equal(await p.locator('.tab:has-text("Logger")').count(),1);
    await p.click('#logger-tab');
    assert.equal(await p.inputValue('#logger-runtime'),'isolated-luau');
    assert(await p.isVisible('#explore-luau'));
+   await p.selectOption('#logger-runtime','isolated-guest');
+   assert(await p.isHidden('#explore-luau'));
+   assert(await p.locator('#trace-mode').isHidden());
+   assert(await p.locator('#check-luau').isHidden());
+   assert(await p.isVisible('#trace-luau'));
    await p.selectOption('#logger-runtime','isolated-53');
    assert(await p.isHidden('#explore-luau'));
    assert(await p.locator('#trace-mode').isHidden());
    assert(await p.locator('#check-luau').isHidden());
    assert.equal(await p.inputValue('#logger-mode'),'native');
+   await p.selectOption('#logger-runtime','isolated-53-legacy');
+   assert(await p.isHidden('#explore-luau'));
+   assert(await p.isHidden('#trace-mode'));
+   assert(await p.isHidden('#check-luau'));
+   assert(await p.isVisible('#trace-luau'));
    await p.selectOption('#logger-runtime','luau');
    await p.waitForSelector('#luau-view.active #logger-runtime');
    await p.selectOption('#logger-runtime','lua53');
@@ -158,6 +213,50 @@ const {chromium}=require('playwright-core'), assert=require('assert');
    assert.equal(await p.locator('.branch-source').count(),1);
    await p.locator('.branch-source').click();
    await p.waitForFunction(()=>[...document.querySelectorAll('.statement-unit.flash')].some(el=>el.innerText.includes('137')));
+   assert.deepEqual(errors,[]);
+ }else if(scenario==='native-clean'){
+   await p.click('#logger-tab');
+   await p.setInputFiles('#event-file',process.argv[4]);
+   await p.waitForFunction(()=>!document.querySelector('#code-levels').hidden);
+   await p.selectOption('#event-type','clean');
+   const summary=await p.inputValue('#trace-code');
+   assert(summary.includes('identical outputs'));
+   await p.click('#expand-detail');
+   assert.equal((await p.inputValue('#trace-code')).split('print(1234)').length-1,40);
+   await p.click('#expand-detail');
+   assert.equal(await p.inputValue('#trace-code'),summary);
+   assert.deepEqual(errors,[]);
+ }else if(scenario==='native-program'){
+   await p.click('#logger-tab');
+   await p.setInputFiles('#event-file',process.argv[4]);
+   await p.waitForFunction(()=>!document.querySelector('#code-levels').hidden);
+   await p.click('#analysis-open');
+   const program=p.locator('.recovery').filter({hasText:'Whole input'});
+   await program.locator('summary').click({timeout:5000});
+   const code=await program.locator('pre').innerText();
+   assert(code.includes('while r0 < 4 do')&&code.includes('break')&&code.includes('print(r0)'));
+   const layout=program.getByLabel('Candidate layout');
+   await layout.selectOption('replay');
+   const replay=await program.locator('pre').textContent();
+   assert.equal(replay,code.split('\n').map(x=>x.trimStart()).join(' '));
+   await layout.selectOption('readable');
+   assert.equal(await program.locator('pre').textContent(),code);
+   // An imported 5.3 report can provide a separate compiler replay.
+   await p.locator('#analysis-overview').getByRole('button',{name:'Close',exact:true}).click();
+   const ir={version:1,functions:[[0,1,2,0,0,[256],['i6'],[1,1,38+(2<<23),1]]],
+     locals:[[]],syntax:{version:1,folded:1,layout:[274,512]}};
+   const events=[{event:'start',runtime:'lua53',seq:1,line:-1,code:'-- Lua 5.3'},
+     {event:'return',seq:2,line:1,return_count:1,code:'return 6',lua53_ir:ir}];
+   await p.setInputFiles('#event-file',{name:'synthetic.jsonl',mimeType:'application/json',
+     buffer:Buffer.from(events.map(x=>JSON.stringify(x)).join('\n'))});
+   const lua=p.locator('.recovery').filter({hasText:'Lua 5.3 · static candidate'});
+   await p.waitForFunction(()=>document.querySelector('option[value="conditions"]').disabled);
+   await p.click('#analysis-open');
+   await lua.locator('summary').click();
+   assert.equal(await lua.getByLabel('Candidate layout').inputValue(),'replay');
+   assert.equal(await lua.locator('pre').textContent(),'return 6');
+   await lua.getByLabel('Candidate layout').selectOption('readable');
+   assert.match(await lua.locator('pre').textContent(),/r0 = 6/);
    assert.deepEqual(errors,[]);
  }else if(scenario==='native-fragments'){
    await p.click('#logger-tab');

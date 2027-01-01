@@ -3,9 +3,11 @@ Use --baseline to compare to b7f79d2. Only the isolated Linux worker executes
 authored fixtures and their projections. Native check only compiles them.
 """
 import hashlib
+from collections import Counter
 from html import escape
 import json
 import os
+import re
 from statistics import median
 from pathlib import Path
 import subprocess
@@ -15,6 +17,75 @@ ROOT = Path(__file__).resolve().parents[1]
 DIR = ROOT / '.build' / 'quality'
 sys.path.insert(0, str(ROOT))
 from tests.fixtures.recovery import corpus, machines
+from luau_syntax import parse_luau
+
+
+def source_shape(code):
+    """Count syntax nodes, never keywords inside strings or comments."""
+    if not code:
+        return None
+    root = parse_luau(code.encode())
+    if root is None or root.has_error or root.descendant_count > 650000:
+        return None
+    counts = Counter()
+    kinds = {'function_declaration': 'functions', 'function_definition': 'functions',
+             'if_statement': 'branches', 'if_expression': 'branches',
+             'elseif_statement': 'branches', 'elseif_clause': 'branches',
+             'for_statement': 'loops', 'while_statement': 'loops', 'repeat_statement': 'loops',
+             'function_call': 'calls', 'assignment_statement': 'assignments',
+             'update_statement': 'assignments'}
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type in kinds:
+            counts[kinds[node.type]] += 1
+        elif node.type == 'identifier':
+            counts['identifiers'] += 1
+            if re.fullmatch(rb'r[0-9]+', node.text):
+                counts['register_tokens'] += 1
+        if node.type in ('binary_expression', 'update_statement'):
+            for child in node.children:
+                op = child.type.removesuffix('=') if node.type == 'update_statement' else child.type
+                if op in ('+', '-', '*', '/', '//', '^', '%'):
+                    counts['operator ' + op] += 1
+        stack.extend(node.named_children)
+    return dict(counts)
+
+
+def structure_report(data):
+    """Paired counts and absolute errors. Equal counts do not prove equivalence."""
+    cases, totals, cache = {}, {}, {}
+
+    def shape(code):
+        if code not in cache:
+            cache[code] = source_shape(code)
+        return cache[code]
+
+    for key, source, inputs in fixtures():
+        expected = shape(source)
+        item = data[key]
+        row = cases[key] = dict(source=expected, inputs=list(inputs), median_ms=item['ms'])
+        for layout, view in [('readable', item), ('program', item.get('program', {}))]:
+            actual = shape(view.get('code'))
+            ok = bool(view and passes(view))
+            row[layout] = dict(shape=actual, behavior=ok)
+            summary = totals.setdefault(layout, Counter())
+            summary['samples'] += 1
+            summary['verified'] += int(ok)
+            if expected is None or actual is None:
+                summary['unscored'] += 1
+                continue
+            summary['paired'] += 1
+            for metric in ('functions', 'branches', 'loops', 'calls', 'assignments'):
+                left, right = expected.get(metric, 0), actual.get(metric, 0)
+                summary[metric + '_source'] += left
+                summary[metric + '_candidate'] += right
+                summary[metric + '_absolute_error'] += abs(left - right)
+            summary['operator_absolute_error'] += sum(
+                abs(expected.get(k, 0) - actual.get(k, 0))
+                for k in expected.keys() | actual.keys() if k.startswith('operator '))
+            summary['register_tokens'] += actual.get('register_tokens', 0)
+    return dict(totals=totals, cases=cases)
 
 
 def fixtures():
@@ -46,7 +117,7 @@ def write(name, data):
 
 def projections(item):
     yield item
-    for mode in ('observed', 'static'):
+    for mode in ('observed', 'static', 'program', 'replay'):
         if mode in item:
             yield item[mode]
 
@@ -197,6 +268,11 @@ def compare():
                 compiled[code] = subprocess.run([executable(),'check',path],capture_output=True,timeout=10).returncode == 0
             item['syntax'] = compiled[code]
         write(version,data)
+        report = structure_report(data)
+        write(version+'-structure',report)
+        for layout, summary in report['totals'].items():
+            print(version, layout, 'structure pairs', summary['paired'], '/', summary['samples'],
+                  'unscored', summary['unscored'], 'register tokens', summary['register_tokens'])
         for group in sorted({k.split('/')[0] for k in data}):
             items = {k:v for k,v in data.items() if k.startswith(group+'/')}
             missing = [k for k,v in items.items() if not v['code']]
@@ -206,6 +282,12 @@ def compare():
             if version=='after':
                 failures.extend(wrong)
                 failures.extend(k for k in missing if k not in ('legacy/opaque','display/error'))
+        if version=='after':
+            for layout in ('program','replay'):
+                programs = {k:v[layout] for k,v in data.items() if 'program' in v}
+                passed = sum(bool(passes(v)) for v in programs.values())
+                print(version, 'whole-program', layout, passed, '/', len(programs))
+                failures.extend(layout+'/'+k for k,v in programs.items() if not passes(v))
         general = [v for k,v in data.items() if k.startswith('general/')]
         for mode in ('observed','static'):
             print(version, mode, 'replayed', sum(bool(v[mode].get('match') and v[mode].get('syntax')) for v in general),

@@ -2,7 +2,7 @@
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
 const {performance}=require('node:perf_hooks');
 const [root,dir]=process.argv.slice(2);
-const scripts=['trace_ir','execution','vm_flow','analysis'].map(f=>path.resolve(root,'ui',f+'.js'));
+const scripts=['trace_ir','lua53_ir','execution','vm_flow','analysis'].map(f=>path.resolve(root,'ui',f+'.js'));
 const js=scripts.filter(f=>fs.existsSync(f)).map(f=>fs.readFileSync(f,'utf8')).join('\n');
 const api=vm.runInNewContext(js+'\n;({liftTraceIR,renderTraceIR,decompileTrace,renderVMFlow,projectVM,'+
   'analyze:typeof Analysis==="undefined"?null:Analysis.inspect,'+

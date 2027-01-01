@@ -1,5 +1,4 @@
 // One virtual clock per trace. Nothing here sleeps or calls an OS scheduler.
-constexpr double frameTime=1.0/60;
 
 uintptr_t taskId(lua_State* L) {
     return reinterpret_cast<uintptr_t>(lua_getthreaddata(L));
@@ -11,7 +10,7 @@ double taskDue(lua_State* L,double dt) {
     double now=session(L).now;
     if(!std::isfinite(dt) || dt>1e9 || now>1e12)
         luaL_error(L,"unsupported task duration");
-    return now+std::max(frameTime,dt);
+    return now+std::max(session(L).frameTime(),dt);
 }
 void enqueue(lua_State* L,Job job,double due,bool immediateSignal=false) {
     auto& s=session(L);
@@ -72,6 +71,8 @@ int waitForChild(lua_State* L,int parent,const string& code) {
         luaL_error(L,"expected child name and optional timeout");
     bool timed=!lua_isnoneornil(L,3);
     double dt=timed?luaL_checknumber(L,3):0;
+    // Positive infinity waits for a child, with no finite scheduler deadline.
+    if(dt==std::numeric_limits<double>::infinity()){timed=false;dt=0;}
     if(!std::isfinite(dt) || dt>1e9) luaL_error(L,"unsupported child timeout");
     auto name=bytes(L,2);
     int id=namedChild(s,parent,name);
@@ -132,7 +133,7 @@ int waitForSignal(lua_State* L,int id,const string& code) {
     lua_pop(L,1);
     // Infinite deadlines are parked, never advanced to by the virtual clock.
     enqueue(L,{L,ref,true,s.now,{},id},std::numeric_limits<double>::infinity());
-    if(animation::waiting(s) || std::find(s.frameSignals.begin(),s.frameSignals.end(),id)!=s.frameSignals.end())virtualFrame::request(L,s.now+frameTime);
+    if(animation::waiting(s) || std::find(s.frameSignals.begin(),s.frameSignals.end(),id)!=s.frameSignals.end())virtualFrame::request(L,s.now+s.frameTime());
     emit(L,"task_wait",code,-1,taskMeta(s,L)+",\"signal\":"+std::to_string(id));
     return lua_yield(L,0);
 }
@@ -180,7 +181,13 @@ int taskWait(lua_State* L) {
         auto& sample=s.timerSamples[taskId(L)];
         if(sample.delay!=duration)sample={duration,0,false};
         ++sample.count;
-        omitted=sample.omitted=sample.count>16 && (sample.count&(sample.count-1))!=0;
+        // A display trace thins repeated waits. Differential replay must
+        // distinguish a 17-frame coroutine from an 18-frame one.
+        omitted=sample.count>16 && (sample.count&(sample.count-1))!=0;
+#ifdef LOGGER_ISOLATED
+        if(s.replay.active)omitted=false;
+#endif
+        sample.omitted=omitted;
         if(omitted)++s.skippedWaits;
     }
     if(!omitted)emit(L,"task_wait","task.wait("+arguments(L,1)+")",-1,taskMeta(s,L)+",\"due\":"+numberText(due));
@@ -346,6 +353,36 @@ int fireOwnedSignal(lua_State*,int,const string&,int,int);
 #ifdef LOGGER_ISOLATED
 bool offerButtonInput(Session&,const char*);
 #endif
+#ifdef LOGGER_ISOLATED
+// Luau computes the next allocation threshold during a full collection.
+// Configure it first so a large live set cannot defer the next cycle
+// past the 64 MiB allocator limit. Only collect at a scheduler boundary.
+void collectClientHeap(Session& s){
+    s.tightHeap=s.tightHeap || s.heap>=48*MiB;
+    lua_gc(s.uiHost,LUA_GCSETGOAL,s.tightHeap?110:125);
+    lua_gc(s.uiHost,LUA_GCSETSTEPMUL,s.tightHeap?1000:400);
+    lua_gc(s.uiHost,LUA_GCCOLLECT,0);
+}
+
+// Snapshot the actual main return before draining any remaining jobs.
+// A background limit remains a limit, even if the entry point returned.
+void recordMainExit(lua_State* L,int status){
+    auto& s=session(L);
+    if(!s.replay.active || status!=LUA_OK || !s.replay.mainExit.empty())return;
+    bool partial=false;
+    const int count=lua_gettop(L);
+    for(int i=1;i<=count;++i){
+        int type=lua_type(L,i);
+        if(type==LUA_TSTRING)partial|=lua_objlen(L,i)>16384;
+        else if(type!=LUA_TNUMBER && type!=LUA_TBOOLEAN && type!=LUA_TNIL)partial=true;
+    }
+    string values=arguments(L,1,nullptr,&partial);
+    s.replay.mainExit=R"(,"main_exit":{"arity":)"+std::to_string(count)+
+        R"(,"values":)"+quote(values,true)+R"(,"partial":)"+(partial?"true":"false")+
+        R"(,"pending":)"+std::to_string(s.jobs.size())+
+        R"(,"events":)"+std::to_string(s.replay.count)+"}";
+}
+#endif
 int drainJobs(lua_State* L,int status,lua_State* target=nullptr,
               double deadline=std::numeric_limits<double>::infinity()) {
     auto& s=session(L);
@@ -353,14 +390,14 @@ int drainJobs(lua_State* L,int status,lua_State* target=nullptr,
         if(target){
             if(lua_status(target)!=LUA_YIELD)return lua_status(target);
             double due=s.jobs.empty()?std::numeric_limits<double>::infinity():s.jobs.begin()->first.first;
-            if(!s.loaded && s.loadedSignal)due=std::min(due,frameTime);
+            if(!s.loaded && s.loadedSignal)due=std::min(due,s.frameTime());
             if(!std::isfinite(due) || due>deadline)break;
         }
         // In the optional startup model, process same-turn defers first.
         // A virtual frame is a deterministic boundary, not a wall clock delay.
-        if(!s.loaded && (s.jobs.empty() || s.jobs.begin()->first.first>=frameTime)){
+        if(!s.loaded && (s.jobs.empty() || s.jobs.begin()->first.first>=s.frameTime())){
             s.loaded=true;
-            s.now=frameTime;
+            s.now=s.frameTime();
             if(s.loadedSignal){
                 int owner=s.signals.at(s.loadedSignal);
                 fireOwnedSignal(L,owner,"-- game.Loaded (virtual frame)",s.loadedSignal,0);
@@ -369,6 +406,8 @@ int drainJobs(lua_State* L,int status,lua_State* target=nullptr,
         }
         auto it=s.jobs.begin();
 #ifdef LOGGER_ISOLATED
+        if(!target && s.uiHost && s.compact && !s.tightHeap && s.heap>=48*MiB)
+            collectClientHeap(s);
         if(!target && s.uiHost && !s.uiOffered && (status==LUA_OK || status==LUA_YIELD)){
             bool parked=!std::isfinite(it->first.first);
             auto timer=s.timerSamples.find(taskId(it->second.co));
@@ -376,7 +415,11 @@ int drainJobs(lua_State* L,int status,lua_State* target=nullptr,
                 (timer->second.count & (timer->second.count-1))==0;
             // Delivery may enqueue a waiter or destroy an owner. Always
             // reacquire the front iterator after a simulated input.
-            if((parked || polling) && offerButtonInput(s,parked?"signal":"timer"))continue;
+            if(s.uiIndex){
+                if(status==LUA_OK && offerButtonInput(s,"returned"))continue;
+            }else if(s.inputAfterMs){
+                if(offerButtonInput(s,"scheduled"))continue;
+            }else if((parked || polling) && offerButtonInput(s,parked?"signal":"timer"))continue;
         }
 #endif
         if(!std::isfinite(it->first.first)) {
@@ -403,7 +446,7 @@ int drainJobs(lua_State* L,int status,lua_State* target=nullptr,
         // At the event ceiling, preserve a real pending timer rather than
         // resuming the main thread without room to log its next effects.
         size_t reserved=s.summary?s.branches.size()+s.callCounts.size()+s.lines.size():0;
-        if((s.compact || s.uiOffered) && !target && status==LUA_YIELD && s.events+reserved>=19995 &&
+        if(!s.replay.active && (s.compact || s.uiOffered) && !target && status==LUA_YIELD && s.events+reserved>=19995 &&
            it->second.co==L && it->second.waiting && !it->second.signal &&
            !it->second.parent && !it->second.remote && !it->second.media &&
            !it->second.experiencePrompt && s.timerSamples.count(1) && s.timerSamples.at(1).count>16){
@@ -413,7 +456,7 @@ int drainJobs(lua_State* L,int status,lua_State* target=nullptr,
         }
 #endif
         // Bound background-only observation, never present pending jobs as complete.
-        if(status==LUA_OK && s.backgroundTicks>=16384 && s.skippedWaits){
+        if(status==LUA_OK && s.backgroundTicks>=(s.longTimers?65536:16384)){
             // A previous timer may have completed exactly at the boundary.
             // Do not suspend an unrelated one-shot job on its account.
             const Job& next=it->second;
@@ -442,7 +485,12 @@ int drainJobs(lua_State* L,int status,lua_State* target=nullptr,
                     releaseJob(L,job);
                     return result;
                 }
-                if(job.co==L)status=result;
+                if(job.co==L){
+                    status=result;
+#ifdef LOGGER_ISOLATED
+                    if(!target)recordMainExit(L,status);
+#endif
+                }
             }
         }
         releaseJob(L,job);
@@ -460,15 +508,14 @@ int closeTask(lua_State* L) {
     auto& s=session(L);
     bool tracked=co && lua_costatus(L,co)==LUA_COSUS &&
         (s.scheduled.count(co) || s.taskNames.count(taskId(co)));
-    int top=lua_gettop(L);
-    lua_pushvalue(L,lua_upvalueindex(1));
-    if(top) lua_pushvalue(L,1);
-    lua_call(L,top?1:0,LUA_MULTRET);
+    // The pinned native close has no upvalues. Run it in this frame so
+    // xpcall handlers see exactly one close, including on invalid arguments.
+    int results=lua_tocfunction(L,lua_upvalueindex(1))(L);
     auto it=s.scheduled.find(co);
     if(it!=s.scheduled.end()) removePending(L,it->second);
     if(tracked)
         emit(L,"task_cancel","coroutine.close("+show(L,1)+")",-1,taskMeta(s,co));
-    return lua_gettop(L)-top;
+    return results;
 }
 void prepareTasks(lua_State* L) {
     lua_getglobal(L,"coroutine");

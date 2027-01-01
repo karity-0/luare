@@ -243,6 +243,15 @@ int gui(lua_State* L,string_view cls,string_view op,const string& call,const Sou
     if(cls=="StarterGui"){
         if(op=="GetCore" || op=="SetCore"){
             luaL_checktype(L,2,LUA_TSTRING);
+            if(set && bytes(L,2)=="SendNotification"){
+                luaL_checktype(L,3,LUA_TTABLE);
+                for(auto key:{"Title","Text"}){
+                    lua_rawgetfield(L,3,key);
+                    if(lua_type(L,-1)!=LUA_TSTRING)engineError(L,"SendNotification requires string %s",key);
+                    lua_pop(L,1);
+                }
+                return scene::done(L,call+" -- simulated notification");
+            }
             engineError(L,"%s: %s has not been registered by the CoreScripts",string(op).c_str(),lua_tostring(L,2));
         }
         int item=enumIndex(L,2,"CoreGuiType");

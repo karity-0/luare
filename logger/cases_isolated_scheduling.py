@@ -12,7 +12,7 @@ local folder=Instance.new("Folder",workspace)
 print("waiting")
 while folder.Parent do task.wait(0.1) end
 ]])); f()"""
-        with patch.object(isolated,"CLEAN_INITIAL_STEPS",4):
+        with patch.object(isolated,"INITIAL_STEPS",4):
             rc,raw=isolated.collect(src,"logger-linux",clean=True)
         rows=list(map(json.loads,raw.splitlines()))
         self.assertTrue(rows[0]["pooled_retry"])
@@ -28,7 +28,7 @@ while folder.Parent do task.wait(0.1) end
 task.delay(2,function() done=true end)
 repeat task.wait(0.01) until done
 print(21)"""
-        with patch.object(isolated,"CLEAN_INITIAL_STEPS",4):
+        with patch.object(isolated,"INITIAL_STEPS",4):
             rc,raw=isolated.collect(src,"logger-linux",clean=True)
         self.assertEqual(rc,0,raw[-500:])
         self.assertIn(b'print(21)',raw)

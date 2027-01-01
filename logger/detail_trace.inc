@@ -11,6 +11,11 @@ struct DetailTrace {
     };
     std::vector<Op> ops;
     std::optional<Op> fast;
+    // A focused replay has its own instruction numbers. Never splice these
+    // references into the ordinary sampled trace.
+    size_t focus=0;
+    std::unordered_map<uintptr_t,int> tables;
+    std::map<size_t,string> slots;
     // Only attribute a fast call after witnessing its success edge.
     static const char* builtin(unsigned id){
         switch(id){
@@ -54,7 +59,10 @@ struct DetailTrace {
 
     std::unordered_map<const void*,string> names;
     size_t until=4096,visited=0,bytes=0,last=0,owner=0;
-    int level=-1,fn=-1,outputs=0,windows=0;
+    int level=-1,fn=-1,outputs=0,effects=0;
+    // Space diagnostic windows across long preludes. Keep room for effects
+    // within the same operation and byte caps, including compact execution.
+    size_t nextWindow=8192;
     bool enabled=false,clipped=false;
     std::array<int,256> links{};
     static constexpr size_t cap=850000;
@@ -87,20 +95,20 @@ struct DetailTrace {
             lua_getglobal(L,name); add(name); lua_pop(L,1);
         }
     }
-    bool due(size_t tick,Instruction word)const{
-        if(!enabled || clipped)return false;
-        if(tick<=until)return true;
-        // A few later calls and the main return are worth sampling even
-        // after a long numeric prelude. Never activate on every loop trip.
-        auto op=LUAU_INSN_OP(word);
-        return (op==LOP_CALL || op==LOP_CALLFB || op==LOP_RETURN || Luau::isFastCall(LuauOpcode(op))) &&
-               tick>until+2048 && windows<24;
+    bool active(size_t tick) const {
+        return enabled && !clipped && (focus ? tick>=focus && tick-focus<49152 : tick<=until || tick>=nextWindow);
     }
-    bool active(size_t tick) const {return enabled && !clipped && tick<=until;}
     void extend(size_t tick,bool output){
         if(!enabled || clipped)return;
-        if(output ? ++outputs<=128 : ++windows<=24)
-            until=std::max(until,tick+(output?96:48));
+        if(output && ++outputs<=128)until=std::max(until,tick+96);
+        if(!output && tick>until && tick<nextWindow && effects<8){
+            ++effects;
+            until=tick+32;
+        }
+        if(tick>=nextWindow){
+            until=std::max(until,tick+47);
+            nextWindow=nextWindow<=SIZE_MAX/2?nextWindow*2:SIZE_MAX;
+        }
     }
     string value(const TValue* v) const{
         if(ttisnil(v))return "nil";
@@ -130,14 +138,14 @@ struct DetailTrace {
     }
     void visit(lua_State* L,int line,size_t tick,int before){
         using std::to_string;
-        if(ops.size()>=5500 || bytes>=cap){clipped=true;return;}
+        if(ops.size()>=(focus?49152u:5500u) || bytes>=(focus?8u*1024*1024:cap)){clipped=true;return;}
         const auto* f=L->ci;
         auto p=f->p;
         int pc=int(f->savedpc-p->code)-1, depth=int(f-L->base_ci);
         auto thread=reinterpret_cast<uintptr_t>(L->userdata);
         int top=int(L->top-f->base);
         if(pc<0 || pc>=p->sizecode || top<0)return;
-        if(tick>until)extend(tick,false);
+        if(!focus && tick>=nextWindow)extend(tick,false);
         ++visited;
         auto word=p->code[pc];
         auto op=LuauOpcode(LUAU_INSN_OP(word));
@@ -159,6 +167,7 @@ struct DetailTrace {
         if(!contiguous)callers.fill(0);
         if(fast){
             if(contiguous && level==depth && fn==p->bytecodeid && pc==fast->next){
+                links.fill(0);
                 bytes+=fast->args.size()+fast->name.size()+110;
                 ops.push_back(std::move(*fast));
             }
@@ -201,6 +210,36 @@ struct DetailTrace {
             return r<256 && links[r]?to_string(links[r]):quote(value(f->base+r),true);
         };
         auto constant=[&](int i){return i>=0&&i<p->sizek?quote(value(p->k+i),true):string("\"<unknown>\"");};
+        if(focus){
+            bool indexed=op==LOP_GETTABLE||op==LOP_GETTABLEKS||op==LOP_GETTABLEN||
+                         op==LOP_SETTABLE||op==LOP_SETTABLEKS||op==LOP_SETTABLEN;
+            int reg=indexed?b:a,table=0;
+            if(indexed && b<top && ttistable(f->base+b))
+                table=tables.emplace(reinterpret_cast<uintptr_t>(hvalue(f->base+b)),int(tables.size()+1)).first->second;
+            string local;
+            int scope=indexed?pc:next;
+            for(int j=0;j<std::min(p->sizelocvars,256);++j){
+                const auto& l=p->locvars[j];
+                if(l.reg==reg && l.startpc<=scope && scope<l.endpc && l.varname && l.varname->len<=48){
+                    local=getstr(l.varname);break;
+                }
+            }
+            slots[tick]="["+to_string(reg)+","+quote(local,true)+","+to_string(table)+","+
+                to_string((op==LOP_CALL||op==LOP_CALLFB)?links[a]:0)+"]";
+            if(op==LOP_GETVARARGS){
+                std::fill(links.begin()+a,links.end(),0);
+                return;
+            }
+            if(op==LOP_MOVE||op==LOP_LOADNIL||op==LOP_LOADN||op==LOP_LOADK||op==LOP_LOADB||
+               op==LOP_GETGLOBAL||op==LOP_GETUPVAL||op==LOP_NEWTABLE||op==LOP_DUPTABLE){
+                Op x{tick,thread,before,depth,p->bytecodeid,pc,line,"bind",
+                    op==LOP_MOVE?"move":op==LOP_GETGLOBAL?"global":op==LOP_GETUPVAL?"upvalue":
+                    op==LOP_NEWTABLE||op==LOP_DUPTABLE?"table":"literal",
+                    op==LOP_MOVE?"["+arg(b)+"]":op==LOP_GETGLOBAL?"["+constant(aux)+"]":"[]",""};
+                x.dest=a;x.want=1;x.next=next;links[a]=0;
+                bytes+=x.args.size()+110;ops.push_back(std::move(x));return;
+            }
+        }
         if(op==LOP_MOVE){links[a]=links[b];return;}
         if(op==LOP_LOADK||op==LOP_LOADKX||op==LOP_LOADN||op==LOP_LOADNIL||op==LOP_LOADB||
            op==LOP_GETGLOBAL||op==LOP_GETIMPORT||op==LOP_GETUPVAL||op==LOP_NEWTABLE||op==LOP_DUPTABLE||
@@ -224,6 +263,7 @@ struct DetailTrace {
                     x.args+="]";
                 }
                 fast=std::move(x);
+                if(focus)return;
             }
             links.fill(0);return;
         }
@@ -278,10 +318,12 @@ struct DetailTrace {
             }else{links.fill(0);return;}
             x.dest=a;x.want=1;links[a]=0;
         }
+        if(focus && (x.kind=="if" || x.kind=="loop"))return;
         bytes+=x.args.size()+x.name.size()+110;
         ops.push_back(std::move(x));
     }
     void output(lua_State* L,size_t tick,int seq){
+        if(focus)return;
         if(!enabled || clipped || ops.size()>=5500 || bytes>=cap || L->ci<=L->base_ci+1)return;
         auto caller=L->ci-1;
         if(!isLua(caller) || !caller->p || !caller->savedpc || isLua(L->ci))return;
@@ -316,7 +358,8 @@ struct DetailTrace {
         using std::to_string;
         if(!enabled)return {};
         string out=R"(,"detail_trace":{"version":1,"steps":)"+to_string(steps)+
-            R"(,"covered":)"+to_string(visited)+R"(,"clipped":)"+(clipped?"true":"false")+R"(,"ops":[)";
+            R"(,"covered":)"+to_string(visited)+R"(,"sampled":)"+(visited<steps?"true":"false")+
+            R"(,"clipped":)"+(clipped?"true":"false")+R"(,"ops":[)";
         for(size_t i=0;i<ops.size();++i){
             auto& x=ops[i];
             if(i)out+=",";
@@ -325,6 +368,18 @@ struct DetailTrace {
                 quote(x.name,true)+","+x.args+","+to_string(x.want)+","+(x.results.empty()?"null":x.results)+
                 ","+to_string(x.edge)+","+to_string(x.source)+","+to_string(x.output)+"]";
         }
-        return out+"]}";
+        out+="]";
+        if(focus){
+            out+=",\"slots\":{";
+            bool first=true;
+            for(auto& x:ops){
+                auto it=slots.find(x.tick);
+                if(it==slots.end())continue;
+                if(!first)out+=",";
+                first=false;out+="\""+to_string(x.tick)+"\":"+it->second;
+            }
+            out+="}";
+        }
+        return out+"}";
     }
 };

@@ -42,7 +42,7 @@ bool addView(Session& s,string_view text){
 }
 const ViewInput* currentInput(Session& s){
     if(s.views.empty())return nullptr;
-    double index=std::floor(s.now/frameTime+1e-7);
+    double index=std::floor(s.now/s.frameTime()+1e-7);
     auto it=s.views.upper_bound(int(std::clamp(index,0.,2147483647.)));
     return it==s.views.begin()?nullptr:&std::prev(it)->second;
 }

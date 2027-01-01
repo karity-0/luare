@@ -219,7 +219,7 @@ struct Step {
 int call(lua_State* L,const string& code,Sources inputs){
     for(int i=5;i>=2;--i)if(lua_isnoneornil(L,i))engineError(L,"Argument %d missing or nil",i-1);
     Step step{float(luaL_checknumber(L,5)),float(luaL_optnumber(L,6,std::numeric_limits<float>::infinity())),
-              float(luaL_optnumber(L,7,frameTime))};
+              float(luaL_optnumber(L,7,session(L).frameTime()))};
     auto& s=session(L);
     auto position=fresh(s,"smoothed"),speed=fresh(s,"velocity");
     auto publish=[&](){

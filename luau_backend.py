@@ -231,19 +231,75 @@ def collect(source: bytes, action: str, *, summary: bool = False, cancel=None, s
     return result
 
 
-def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False, clean=False, script_path=None, profile=None) -> dict:
+def _local_limit_plan(source, result, command, directory, cancel):
+    """Keep the failing input's events and exit status. Never run the copy."""
+    rows=result['events']
+    if (result['exit']!=1 or len(rows)!=2 or rows[0]['event']!='start'
+            or rows[-1]['event']!='error' or 'lua53_ir' in rows[-1] or 'lua53_ir_omitted' in rows[-1]
+            or ': too many local variables (limit is 200) in ' not in rows[-1].get('code','')):
+        return
+    if cancel is not None and cancel.is_set():
+        return
+    try:
+        from tools.compact_locals import compact
+        # Prefer original binding names and lexical scopes. If the compiler
+        # still runs out of registers, fall back to the compact slot layout.
+        for preserve in (True,False):
+            if cancel is not None and cancel.is_set():
+                return
+            diagnostics={}
+            try:
+                copy,blocks=compact(source,diagnostics=diagnostics,preserve=preserve)
+            except ValueError:
+                if preserve:
+                    continue
+                return
+            with tempfile.TemporaryFile() as pipe:
+                pipe.write(copy)
+                pipe.seek(0)
+                check=capture([*command,'--compile53-stdin'],directory,cancel,timeout=25,stdin=pipe)
+            events=check['events']
+            if (len(events)!=2 or events[0].get('compile_only') is not True
+                    or events[0].get('isolation')!='linux-seccomp-v1' or events[0].get('event')!='start'):
+                return
+            if preserve and check['exit']==1 and events[-1].get('event')=='error':
+                continue
+            if (check['exit'] or events[-1].get('event')!='check'
+                    or not isinstance(events[-1].get('lua53_ir'),dict)):
+                return
+            rows[-1]['local_limit_plan']=dict(blocks=blocks,ir=events[-1]['lua53_ir'],**diagnostics)
+            return
+    except (ValueError,ImportError,OSError,RuntimeError,RecursionError,StopIteration):
+        # A diagnostic is optional. A missing compiler or unsupported block
+        # must not replace the original parse error with a controller error.
+        return
+
+
+def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False, clean=False, script_path=None, profile=None, replay_tick_us=None, retain_chunks=False, diagnose_locals=False) -> dict:
     """Only the WSL supervisor receives the snapshot. No native fallback."""
-    if runtime not in ('isolated-luau','isolated-53') or len(source)>MAX_SOURCE:
+    legacy=runtime=='isolated-53-legacy'
+    strict=runtime=='isolated-luau-strict'
+    if strict:
+        if explore or clean:
+            raise ValueError("Strict service lookup requires a Luau trace")
+        runtime='isolated-luau'
+    lua53=legacy or runtime=='isolated-53'
+    if (not lua53 and runtime!='isolated-luau') or len(source)>MAX_SOURCE:
         raise ValueError("Invalid isolated trace request")
+    if legacy and (clean or retain_chunks or diagnose_locals):
+        raise ValueError("Invalid legacy Lua 5.3 options")
     root=LOGGER_ROOT
-    worker='logger53-linux' if runtime=='isolated-53' else 'logger-linux'
+    worker='logger53-linux' if lua53 else 'logger-linux'
     if not (root/'.build'/worker).is_file() or not (root/'isolated.py').is_file():
         raise RuntimeError("Run python install.py --isolated first. No code was run.")
     if os.name=='nt':
         wsl=Path(os.environ['SystemRoot'])/'System32'/'wsl.exe'
-        args=[str(wsl),'--cd',str(root),'--exec','/usr/bin/python3','-I','isolated.py','--stdin']
+        command=[str(wsl),'--cd',str(root),'--exec','/usr/bin/python3','-I','isolated.py']
     else:
-        args=['/usr/bin/python3','-I',str(root/'isolated.py'),'--stdin']
+        command=['/usr/bin/python3','-I',str(root/'isolated.py')]
+    args=[*command,'--legacy53-stdin' if legacy else '--stdin']
+    if strict:
+        args.append('--strict-services')
     if explore:
         if runtime!='isolated-luau':raise ValueError("Exploration requires isolated Luau")
         args.append('--explore')
@@ -257,6 +313,13 @@ def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False,
     if script_path is not None:
         if runtime!='isolated-luau':raise ValueError("Script paths require Luau")
         args.extend(('--script-path',script_path))
+    if replay_tick_us is not None:
+        if runtime!='isolated-luau' or explore or type(replay_tick_us) is not int or not 1<=replay_tick_us<=1000000:
+            raise ValueError("Invalid replay clock")
+        epoch=time.time_ns()//1000000
+        args.extend(('--replay-epoch-ms',str(epoch),'--replay-tick-us',str(replay_tick_us)))
+    if retain_chunks and runtime=='isolated-luau' and not explore:
+        args.append('--retain-chunks')
     if runtime=='isolated-53':
         args.append('--lua53')
     with tempfile.TemporaryDirectory(prefix="luare-isolated-") as directory, tempfile.TemporaryFile() as pipe:
@@ -264,10 +327,27 @@ def collect_isolated(source: bytes, runtime: str, cancel=None, *, explore=False,
         pipe.seek(0)
         started=time.monotonic()
         result=capture(args,directory,cancel,timeout=62 if runtime=="isolated-luau" and not explore else 35,stdin=pipe)
+        if (diagnose_locals and runtime=='isolated-53' and
+                result['events'][0].get('isolation')=='linux-seccomp-v1'):
+            _local_limit_plan(source,result,command,directory,cancel)
     rows=result['events']
+    if strict and (rows[0]['event']!='start' or rows[0].get('strict_services') is not True):
+        raise ValueError("Missing strict service lookup confirmation")
+    if legacy:
+        seed=rows[0].get('table_seed')
+        if (rows[0]['event']!='start' or rows[0].get('legacy53') is not True or
+                type(seed) is not int or not 0<=seed<2**32):
+            raise ValueError("Missing legacy Lua 5.3 worker confirmation")
+    elif rows[0].get('legacy53'):
+        raise ValueError("Unexpected legacy Lua 5.3 worker")
     if rows[0]['event']=='start':
         if rows[0].get('isolation')!='linux-seccomp-v1':
             raise ValueError("Unexpected isolation worker")
-        identify(rows[0],source,'lua53' if runtime=='isolated-53' else 'luau',
+        if replay_tick_us is not None and (rows[0].get('replay_epoch_ms')!=epoch or
+                                           rows[0].get('replay_tick_us')!=replay_tick_us):
+            raise ValueError("Unexpected isolated clock")
+        if profile is not None and any(rows[0].get('profile',{}).get(k)!=v for k,v in profile.items()):
+            raise ValueError("Unexpected isolated profile")
+        identify(rows[0],source,'lua53' if lua53 else 'luau',
                  'explore' if explore else 'clean' if clean else 'summary',started)
     return result

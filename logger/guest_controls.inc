@@ -54,7 +54,7 @@ void pointer(Session& s,const Packet& p){
     ViewInput next=view?*view:ViewInput{1280,720,-1,-1,0,0,.5f};
     auto pixel=[](double n){return int(std::clamp(n,-1e8,1e8));};
     next.x=pixel(p.x);next.y=pixel(p.y);
-    int frame=int(std::clamp(std::floor(s.now/frameTime+1e-7),0.,2147483647.));
+    int frame=int(std::clamp(std::floor(s.now/s.frameTime()+1e-7),0.,2147483647.));
     s.views[frame]=next;
 }
 void flush(lua_State* L){
@@ -194,7 +194,7 @@ int send(lua_State* L,string_view op,const string& call){
     }
     if(input.pending.size()>=1024 || ++input.delivered>8192)stop(s,"virtual input budget",L);
     input.pending.push_back(p);
-    virtualFrame::request(L,s.now+frameTime);
+    virtualFrame::request(L,s.now+s.frameTime());
     return scene::done(L,call);
 }
 int activate(lua_State* L,string_view op,const string& call){

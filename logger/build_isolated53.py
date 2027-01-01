@@ -12,7 +12,14 @@ with tempfile.TemporaryDirectory() as d:
     code=state.read_text()
     mark='  luai_userstatethread(L, L1);'
     assert code.count(mark)==1
-    state.write_text(code.replace(mark,'  { extern void logger_thread(lua_State*); logger_thread(L1); }\n'+mark))
+    code=code.replace(mark,'  { extern void logger_thread(lua_State*); logger_thread(L1); }\n'+mark)
+    # Independent processes normally have different orders for string
+    # keys in pairs(). Only a paired offline run can request a shared seed.
+    seed='  g->seed = makeseed(L);'
+    assert code.count(seed)==1
+    state.write_text(code.replace(seed,'''  { extern int logger_table_seed53(unsigned int*);
+    if (!logger_table_seed53(&g->seed)) g->seed = makeseed(L);
+  }'''))
     # Lua 5.3 interns integer constants using pointer-sized keys. The
     # compiler checks the full integer before reuse, but key collisions
     # affect the ordering and number of constants in string.dump.
@@ -22,6 +29,28 @@ with tempfile.TemporaryDirectory() as d:
     assert code.count(key)==1
     compiler.write_text('extern int observer_dump_width;\n'+code.replace(
         key,'setpvalue(&k, cast(void*, observer_dump_width == 4 ? cast(size_t, cast(unsigned int, n)) : cast(size_t, n)));'))
+    # Record the parser's typed operands and its own constant reductions.
+    # The observer is enabled only for the initial text chunk.
+    lex=Path(d)/'llex.c'
+    code=lex.read_text()
+    mark='    ls->t.token = llex(ls, &ls->t.seminfo);  /* read next token */'
+    assert code.count(mark)==1
+    lex.write_text(code.replace(mark,mark+'''
+  { extern void logger_token53(LexState*,const char*);
+    int t=ls->t.token;
+    logger_token53(ls,t>=FIRST_RESERVED && t<TK_EOS ? luaX_tokens[t-FIRST_RESERVED] : NULL);
+  }'''))
+    parser=Path(d)/'lparser.c'
+    code=parser.read_text()
+    start='static BinOpr subexpr (LexState *ls, expdesc *v, int limit) {'
+    end='  return op;  /* return first untreated operator */'
+    assert code.count(start)==code.count(end)==1
+    parser.write_text(code.replace(start,start+'''
+  extern size_t logger_mark53(void);
+  extern void logger_reduce53(size_t,const expdesc*);
+  size_t mark=logger_mark53();
+  int firstpc=ls->fs->pc;''').replace(end,'''  if (ls->fs->pc == firstpc) logger_reduce53(mark,v);
+'''+end))
     # Keep native allocation sizes and text-only loading.
     dump=Path(d)/'ldump.c'
     code=dump.read_text()
@@ -94,7 +123,7 @@ with tempfile.TemporaryDirectory() as d:
     setobj2s(L,key,result);
   }'''))
     subprocess.run(['make','-s','-j4','liblua.a','MYCFLAGS=-fPIE -fstack-protector-strong'],cwd=d,check=True)
-    subprocess.run(['g++','-std=c++17','-I.','-fPIE','-pie','-fstack-protector-strong','-Wl,-z,relro,-z,now',root/'isolated53.cpp','liblua.a','-o','observer'],cwd=d,check=True)
+    subprocess.run(['g++','-std=c++17','-I.','-fPIE','-pie','-fstack-protector-strong','-Wl,-z,relro,-z,now',root/'isolated53.cpp','liblua.a','-l:libgcrypt.so.20','-o','observer'],cwd=d,check=True)
     out=root/'.build/logger53-linux'
     out.parent.mkdir(exist_ok=True)
     tmp=out.with_suffix('.new')

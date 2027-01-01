@@ -141,6 +141,18 @@ class VMTests(unittest.TestCase):
         self.assertEqual(rows[-1]['event'],'return')
         return rows
 
+    def test_isolated_guest_clock_and_profile(self):
+        code=b'local t=os.clock() local g=getgenv() task.wait(1) return g==getgenv(),os.clock()-t'
+        out=luau_backend.collect_isolated(code,'isolated-luau',profile={'executor':'executor'},replay_tick_us=1000)
+        first=out['events'][0]
+        self.assertEqual(first['profile']['executor'],'executor')
+        self.assertEqual(first['replay_tick_us'],1000)
+        self.assertGreater(first['replay_epoch_ms'],0)
+        self.assertEqual(out['events'][-1]['code'],'return true, 1.001')
+        for invalid in (0,True,-1,1000001):
+            with self.assertRaises(ValueError):
+                luau_backend.collect_isolated(code,'isolated-luau',replay_tick_us=invalid)
+
     def lift(self,name):
         rows=self.trace(FIXTURES[name],name in ('branch','jump','constant'))
         return rows,self.render(rows)

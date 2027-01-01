@@ -292,7 +292,7 @@ void advance(lua_State* L){
         int f=worldMethods::fieldTable(L,id);
         auto get=[&](const char* field){lua_getfield(L,f,field);double v=lua_tonumber(L,-1);lua_pop(L,1);return v;};
         auto set=[&](const char* field,double v){lua_pushnumber(L,float(v));lua_setfield(L,f,field);};
-        double dt=frameTime;
+        double dt=s.frameTime();
         double weight=get("WeightCurrent"),target=get("WeightTarget");
         if(t.fade>dt){
             set("WeightCurrent",weight+(target-weight)*dt/t.fade);t.fade-=float(dt);
@@ -401,7 +401,7 @@ int trackCall(lua_State* L,int id,string_view k,const string& code){
         if(!t.order)t.order=++s.animationOrder;
         scene::done(L,code);
         notify(L,t.animator,"AnimationPlayed",id);
-        if(waiting(s))virtualFrame::request(L,s.now+frameTime);
+        if(waiting(s))virtualFrame::request(L,s.now+s.frameTime());
         return 0;
     }
     if(k=="Stop"){

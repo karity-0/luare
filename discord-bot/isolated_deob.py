@@ -35,7 +35,7 @@ def main():
     if len(raw) > 10 * 1024 * 1024:
         os._exit(1)
     with analysis_scope():
-        result, details = analyze_source(raw.decode("utf8"), options)
+        result, details = analyze_source(raw.decode("utf8"), options, bounded=True)
     details["isolation"] = "linux-seccomp-v1"
     data = json.dumps([result, details], ensure_ascii=False).encode("utf8")
     if len(data) > 32 * 1024 * 1024:

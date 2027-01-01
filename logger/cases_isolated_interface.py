@@ -2,6 +2,105 @@ import isolated
 
 
 class InterfaceCases:
+    def test_drag_sequence(self):
+        rows,paths=self.ui_trace(b'''
+local dragging=false
+local user=game:GetService("UserInputService")
+make("Drag").InputBegan:Connect(function() dragging=true end)
+user.InputChanged:Connect(function() if dragging then print("dragging") end end)
+user.InputEnded:Connect(function() if dragging then print("released") end end)
+''')
+        drag=next(p for p in paths if p['event']=='InputChanged' and p.get('via'))
+        end=next(p for p in paths if p['event']=='InputEnded' and len(p.get('via',[]))==2)
+        self.assertIn('print("dragging")',[r['code'] for r in drag['rows']])
+        self.assertIn('print("released")',[r['code'] for r in end['rows']])
+
+    def test_input_frame_and_exported_callbacks(self):
+        rows,paths=self.ui_trace(b'''
+local box=Instance.new("TextBox",screen)
+box.FocusLost:Connect(function(enter,input) print("focus",enter,input.KeyCode.Name) end)
+box.InputBegan:Connect(function(input) print("begin",input.UserInputType.Name) end)
+local user=game:GetService("UserInputService")
+user.InputChanged:Connect(function(input,processed) print("change",processed) end)
+user.InputEnded:Connect(function(input,processed) print("end",processed) end)
+game:GetService("RunService").RenderStepped:Connect(function(dt) print("frame",dt>0) end)
+game:GetService("CoreGui").ChildRemoved:Connect(function(child) print("child",child==screen) end)
+return {Close=function() print("closed") end}
+''')
+        self.assertEqual(rows[-1]['event'],'return')
+        effects={p['event']:[r['code'] for f in p.get('callbacks',[]) for r in f['rows'] if r['event']=='output'] for p in paths}
+        for event,expected in [('FocusLost','"focus", true, "Return"'),('InputBegan','"begin", "MouseButton1"'),
+                ('InputChanged','"change", false'),('InputEnded','"end", false'),('RenderStepped','"frame", true'),
+                ('ChildRemoved','"child", true'),('Close','"closed"')]:
+            self.assertIn('print('+expected+')',effects.get(event,[]),effects)
+        self.assertFalse(any(r['event']=='output' and r['code']=='print("closed")' for r in rows))
+
+    def test_hover_followup_and_child_jobs(self):
+        rows,paths=self.ui_trace(b'''
+local open=make("Open")
+open.MouseEnter:Connect(function(x,y) print("hover",x,y) end)
+open.Activated:Connect(function()
+    local nextButton=make("Next")
+    nextButton.Activated:Connect(function() print("second") end)
+    task.defer(function()
+        task.wait(.01)
+        print("child")
+        task.spawn(function() print("grandchild") end)
+    end)
+end)
+''')
+        by_event={(p["event"],p["label"]):p for p in paths}
+        hover=by_event["MouseEnter","Open"]
+        self.assertIn('print("hover", 0, 0)',[r['code'] for r in hover['rows']])
+        click=by_event["Activated","Open"]
+        follow=by_event["Activated","Next"]
+        self.assertEqual(follow["via"],[click["signal"]])
+        self.assertIn('print("second")',[r['code'] for r in follow["rows"]])
+        job,=click['callbacks'][0]['tasks']
+        self.assertIn('print("child")',[r['code'] for r in job["rows"]])
+        self.assertIn('print("grandchild")',[r['code'] for r in job["tasks"][0]['rows']])
+        self.assertFalse(any(r['event']=='output' for r in rows))
+
+    def test_listener_loop_metadata(self):
+        rows,paths=self.ui_trace(b"""
+local b=make("Loop")
+b.Activated:Connect(function(input,n)
+    for i=1,5 do print(i) end
+    task.wait(.02)
+    print("resumed")
+end)
+""")
+        fn,=paths[0]['callbacks']
+        self.assertEqual(fn['status'],'returned')
+        outputs=[r for r in fn['rows'] if r['event']=='output']
+        self.assertEqual([r['code'] for r in outputs],['print(%s)'%i for i in range(1,6)]+['print("resumed")'])
+        self.assertTrue(all(r.get('stack_id') and r.get('listener_root') for r in outputs[:5]))
+        self.assertTrue(any(r.get('connection')==fn['connection'] and r.get('callback_id')==fn['callback_id']
+                            for r in rows if r.get('action')=='Connect'))
+
+    def test_idle_replay_separate(self):
+        import json
+        src=b'''local p=game:GetService("Players").LocalPlayer
+p.Idled:Connect(function(seconds)
+    print(seconds)
+    game:GetService("VirtualUser"):CaptureController()
+end)'''
+        rc,raw=isolated.collect(src,"logger-linux",replay_seed=7,replay_epoch_ms=1000,replay_tick_us=1000)
+        rows=list(map(json.loads,raw.splitlines()))
+        self.assertEqual(rc,0)
+        self.assertFalse(any(r['event']=='output' for r in rows))
+        offer=next(r for r in rows if r['event']=='ui_choices')
+        path,=offer['ui_paths']
+        self.assertEqual((path['event'],path['status']),('Idled','return'))
+        events=path['rows']
+        begin=next(r for r in events if r['event']=='callback_begin')
+        output=next(r for r in events if r['event']=='output')
+        self.assertEqual((output['thread'],output['code']),(begin['callback_thread'],'print(120)'))
+        self.assertTrue(any('no host input' in r['code'] for r in events))
+        self.assertEqual(path['callbacks'][0]['status'],'returned')
+        rc,_=isolated.capture(b'game:GetService("VirtualUser"):CaptureController()')
+        self.assertEqual(rc,1)
+
     def test_independent_button_paths(self):
         src=b"""
 local pressed=false
@@ -29,6 +128,9 @@ print("after")
         for path,value in zip(paths,("A","B")):
             self.assertEqual(path["status"],"return")
             self.assertFalse(path["clipped"])
+            callback,=path['callbacks']
+            self.assertEqual(callback['status'],'returned')
+            self.assertEqual([r['code'] for r in callback['rows'] if r['event']=='output'],['print("'+value+'")'])
             self.assertEqual([x["code"] for x in path["rows"] if x["event"]=="output"],
                              ['print("'+value+'")','print("after")'])
 

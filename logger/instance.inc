@@ -13,7 +13,7 @@ void attach(lua_State* L,int id,int parent) {
     if (obj.locked) luaL_error(L,"Parent is locked after Destroy");
     for(int p=parent;p && s.tree.count(p);p=s.tree.at(p).parent) {
         if (p==id) luaL_error(L,"cyclic parenting");
-        if (s.tree.at(p).locked) luaL_error(L,"parent destroyed");
+        // Destroy locks the old nodes' own Parent, not a newly attached child's.
     }
     if (obj.parent==parent) return;
     obj.lastLayout=0;
@@ -205,7 +205,7 @@ bool initialService(string_view cls){
     return false;
 }
 namespace localChat {void initialize(lua_State*);}
-namespace clientPlayer {void init(lua_State*,Object*);}
+namespace clientPlayer {void init(lua_State*,Object*,int peer=0);}
 void initializeService(lua_State* L,const string& key,int parent){
     auto& s=session(L);
     instance(L,object(L,-1),key,parent);
@@ -286,6 +286,14 @@ void initializeService(lua_State* L,const string& key,int parent){
             lua_pop(L,1);
         }
         lua_pop(L,1);
+        // Optional offline roster. These are service-owned children, not
+        // clones of the client or user-creatable instances.
+        for(int peer=1;peer<=s.replayPeers;++peer){
+            makeObject(L,{},"peer"+std::to_string(peer));
+            instance(L,object(L,-1),"Player",service);
+            clientPlayer::init(L,object(L,-1),peer);
+            lua_pop(L,1);
+        }
     }
 }
 // Materialize the same initial tree for direct traversal and selectors.

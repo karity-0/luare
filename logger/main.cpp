@@ -10,6 +10,7 @@
 #include "lua.h"
 #include "lualib.h"
 #include "lstate.h"
+#include "lgc.h"
 #include "ltable.h"
 #include "lapi.h"
 #include "lnumutils.h"
@@ -52,10 +53,37 @@ bool systemDigest(std::string_view,const unsigned char*,unsigned long,unsigned c
 
 LUAU_FASTFLAG(DebugLuauBufferVectorLibrary)
 LUAU_FASTFLAG(LuauCoroutineFinally)
+LUAU_FASTFLAG(LuauCompileReuseLocalRegs)
+LUAU_FASTFLAG(LuauCompileReuseLowersLimit)
 
 lua_CFunction loggerWrappedEntry();
 
 namespace {
+// Keep original bytecode for every input that already compiles. On local
+// exhaustion let Luau prove which slots are dead, including captured locals.
+// Workers compile on one thread. Restore both flags before running guest code.
+string compileSource(const string& source, Luau::CompileOptions options, bool& reused) {
+    reused=false;
+    auto code=Luau::compile(source,options);
+    if(code.empty() || code.front()!=0 ||
+       code.find("Out of local registers when trying to allocate ")==string::npos)
+        return code;
+    struct Restore {
+        bool reuse=FFlag::LuauCompileReuseLocalRegs.value;
+        bool active=FFlag::LuauCompileReuseLowersLimit.value;
+        ~Restore(){
+            FFlag::LuauCompileReuseLocalRegs.value=reuse;
+            FFlag::LuauCompileReuseLowersLimit.value=active;
+        }
+    } restore;
+    FFlag::LuauCompileReuseLocalRegs.value=true;
+    FFlag::LuauCompileReuseLowersLimit.value=true;
+    options.optimizationLevel=1;
+    auto retry=Luau::compile(source,options);
+    if(retry.empty() || retry.front()==0)return code;
+    reused=true;
+    return retry;
+}
 constexpr size_t MiB = 1024 * 1024;
 constexpr int ProxyTag = 42;
 struct Object { int id, fields, fallback=0; bool legacySignal=false; };
@@ -242,6 +270,7 @@ struct StepLocation {
     const string *lhsName=nullptr,*rhsName=nullptr;
     unsigned char firstType=0;
     int resultCount=-1;
+    int callArgs=-1;
     bool tableMeta=false;
     template<class State> void operands(const CallInfo* frame,const State& state,int live){
         lhsName=rhsName=nullptr;
@@ -252,6 +281,7 @@ struct StepLocation {
             int a=LUAU_INSN_A(word);
             int b=LUAU_INSN_B(word);
             if(op==LOP_RETURN)resultCount=b?b-1:live-a;
+            else callArgs=b?b-1:live-a-1;
             if(a>=live || (op==LOP_RETURN && resultCount<=0))return;
             auto v=frame->base+a;
             firstType=ttisfunction(v)?(clvalue(v)->isC?1:2):3+ttype(v);
@@ -358,7 +388,7 @@ struct SourceFlow {
     std::map<uintptr_t,EntryArgs> entryArgs;
     std::map<uintptr_t,std::pair<uintptr_t,int>> callers;
     Crossing crossing;
-    lua_CFunction errorFn=nullptr;
+    lua_CFunction errorFn=nullptr,envFn=nullptr;
     std::optional<SavedCell> thrown;
     size_t recoveredCallers=0,recoveredErrors=0;
     int coIn=0,coOut=0;
@@ -511,7 +541,7 @@ struct SourceFlow {
         std::vector<std::pair<int,RegisterSource>> entries;
     };
     std::optional<ArraySearch> search;
-    lua_CFunction moveFn=nullptr,cloneFn=nullptr,pcallFn=nullptr;
+    lua_CFunction moveFn=nullptr,cloneFn=nullptr,pcallFn=nullptr,xpcallFn=nullptr;
     lua_CFunction freezeFn=nullptr,isFrozenFn=nullptr,clearFn=nullptr;
     int packDest=-1,unpackPC=-1;
     std::map<string,int> tableConsumers;
@@ -792,6 +822,8 @@ struct ViewInput {
 #include "vm_ir.inc"
 
 #include "detail_trace.inc"
+#include "nil_origins.inc"
+#include "dynamic_trace.inc"
 struct LocalTween {
     int target=0,goals=0,initial=0,signal=0,generation=0,style=0,direction=0,repeat=0,callback=0;
     double delay=0,duration=0,start=0,elapsed=0,last=-1;
@@ -837,6 +869,9 @@ struct Grid {
     int count=0;
 };
 }
+#ifdef LOGGER_ISOLATED
+#include "replay_events.inc"
+#endif
 struct Session {
     struct Track {
         struct Point {float time;bool marker;string name,value;};
@@ -859,6 +894,10 @@ struct Session {
     std::map<string,int> renderBinds;
     std::array<int,7> frameSignals{};
     int frameTicks=0;
+    int frameHz=60;
+    bool frameHzSet=false;
+    bool longTimers=false;
+    double frameTime() const {return 1.0/frameHz;}
     double frameUntil=0;
     bool framePending=false;
     std::unordered_map<string,int> propertyDefaults;
@@ -894,20 +933,56 @@ struct Session {
     std::unordered_map<int,std::array<std::pair<string,uint32_t>,32>> collisionGroups;
     std::unordered_map<int,int> legacyGroups;
     DetailTrace details;
+    NilOrigins origins;
+    std::unique_ptr<DynamicTrace> dynamic;
     TraceProgram ir;
     VmWindows vm;
     std::map<int,ViewInput> views;
     bool inferMembers=false,modelServicesReady=false,deferredSignals=false;
+    bool strictServices=false;
+    bool studioRestrictedGlobals=false;
     std::vector<QuerySettings> queries;
     size_t queryEntries=0,rayWork=0,sceneEpoch=1;
     double sceneTime=0;
     size_t syntaxBudget=MiB;
 #ifdef LOGGER_ISOLATED
-    bool localSource=false, pooledRetry=false;
+    replayEvents::Sink replay;
+    bool tightHeap=false;
+    string replayReport() const {
+        size_t parked=0,repeating=0;
+        double latest=now;
+        for(const auto& [key,job]:jobs){
+            if(!std::isfinite(key.first)){++parked;continue;}
+            latest=std::max(latest,key.first);
+            if(!job.waiting || job.signal || job.parent || job.remote || job.media || job.experiencePrompt)continue;
+            auto sample=timerSamples.find(reinterpret_cast<uintptr_t>(lua_getthreaddata(job.co)));
+            if(sample!=timerSamples.end() && sample->second.count>16)++repeating;
+        }
+        return replay.report()+R"(,"replay_menus":[)"+uiMenus+R"(],"replay_state":{"heap_bytes":)"+std::to_string(heap)+
+            R"(,"virtual_time":)"+std::to_string(now)+R"(,"latest_due":)"+std::to_string(latest)+
+            R"(,"frame_hz":)"+std::to_string(frameHz)+R"(,"parked":)"+std::to_string(parked)+
+            R"(,"repeating_timers":)"+std::to_string(repeating)+
+            R"(,"tight_heap":)"+(tightHeap?"true":"false")+
+            R"(,"frames":)"+std::to_string(frameTicks)+
+            R"(,"jobs":)"+std::to_string(jobs.size())+
+            R"(,"background_ticks":)"+std::to_string(backgroundTicks)+
+            (inputAfterMs && firstMenuTime>=0?R"(,"first_menu_time":)"+std::to_string(firstMenuTime):"")+
+            (replay.timerPairs?R"(,"timer_only_pairs":)"+std::to_string(replay.timerPairs)+
+              R"(,"timer_only_thread":)"+std::to_string(replay.timerThread)+
+              R"(,"timer_only_since":)"+std::to_string(replay.timerSince):"")+"}";
+    }
+    bool localSource=false, pooledRetry=false, longCompute=false, retainChunks=false;
+    size_t retainedChunkBytes=0;
     double cpuSeconds=10.0;
     lua_State* uiHost=nullptr;
+    lua_State* uiEntry=nullptr;
     int uiChoice=0;
-    bool uiOffered=false;
+    bool uiOffered=false,inspectNext=false;
+    unsigned inputAfterMs=0;
+    double firstMenuTime=-1;
+    std::vector<int> uiChoices;
+    size_t uiIndex=0;
+    string uiMenus;
     unsigned compiledChunks=0;
     size_t sourceRemaining=16*MiB;
     int nextPrototype=0;
@@ -1043,6 +1118,22 @@ struct Session {
     int readResults=1;
     static constexpr size_t trailSize=16;
     StepLocation trail[trailSize]{};
+    // A single observed first result. No table pointer or guest values
+    // survive the return. Check the exact continuation before using it.
+    struct TableReturn {
+        size_t step=0;
+        uintptr_t thread=0;
+        int depth=0,caller=-1,next=-1,dest=-1,proto=-1,pc=-1,count=0;
+    } tableReturn;
+    void noteTableReturn(const lua_State* L,const Instruction* pc,int count) noexcept {
+        const auto* ci=L->ci;
+        if(ci<=L->base_ci || (ci->flags & LUA_CALLINFO_RETURN) || !ci->p)return;
+        const auto* caller=ci-1;
+        if(!isLua(caller) || !caller->p || !caller->savedpc)return;
+        tableReturn={steps,reinterpret_cast<uintptr_t>(L->userdata),int(caller-L->base_ci),
+            caller->p->bytecodeid,int(caller->savedpc-caller->p->code),int(ci->func-caller->base),
+            ci->p->bytecodeid,int(pc-ci->p->code),count};
+    }
     bool flushingLimit=false;
     RecentStep recent;
     int signalSerial=INT_MIN;
@@ -1280,14 +1371,15 @@ struct Session {
         unsigned width=0;
         bool integerWrite=false;
         size_t comparedWrites=0,changedWrites=0,lastChangedWrite=0;
-        // Summaries per native operation, not per buffer identity. Inspect
-        // available argument slots only; never touch the underlying byte data.
-        unsigned seen=0,low=0,high=0,previous=0,largest=0,sequential=0;
+        // Pool counts by operation. Only compare the in-bounds byte range
+        // the witnessed call is about to overwrite.
+        size_t seen=0,sequential=0,untracked=0;
+        unsigned low=0,high=0,previous=0,largest=0;
         size_t lastExpansion=0,lastNewOffset=0;
         // A bounded set of starting offsets per operation, pooled over all
         // buffer objects. No bytes or VM pointers leave the worker.
         std::vector<uint64_t> offsets;
-        unsigned distinct=0,untracked=0,blockNew=0;
+        unsigned distinct=0,blockNew=0;
         unsigned blockLow=0,blockHigh=0,blockAdjacent=0;
         void observeRange(const TValue* args,size_t step,bool hasValue) noexcept {
             if(!ttisbuffer(args) || !ttisnumber(args+1))return;
@@ -1336,6 +1428,19 @@ struct Session {
         }
     };
     std::unordered_map<lua_CFunction,NativeCount> nativeCounts;
+    // The registry owns each counter for the session. Cache only hits and
+    // compare the full function pointer before reusing the entry.
+    struct NativeSlot { lua_CFunction function=nullptr; NativeCount* count=nullptr; };
+    NativeSlot nativeCache[256]{};
+    NativeCount* nativeCounter(lua_CFunction fn) noexcept {
+        auto key=reinterpret_cast<uintptr_t>(fn);
+        auto& cached=nativeCache[((key>>4)^(key>>12))&255];
+        if(cached.function==fn)return cached.count;
+        auto it=nativeCounts.find(fn);
+        if(it==nativeCounts.end())return nullptr;
+        cached={fn,&it->second};
+        return cached.count;
+    }
     // Only witnessed direct CALLs. No stack growth, guest code or allocation,
     // including on the metered lightweight path.
     void countBuiltin(const lua_State* L,Instruction instruction) noexcept {
@@ -1344,17 +1449,16 @@ struct Session {
         if(op!=LOP_CALL && op!=LOP_CALLFB)return;
         int reg=LUAU_INSN_A(instruction);
         if(reg>=frame->p->maxstacksize || !iscfunction(frame->base+reg))return;
-        auto it=nativeCounts.find(clvalue(frame->base+reg)->c.f);
-        if(it!=nativeCounts.end()){
-            ++it->second.calls;
-            it->second.last=steps;
-            if(it->second.width){
+        if(auto* counter=nativeCounter(clvalue(frame->base+reg)->c.f)){
+            ++counter->calls;
+            counter->last=steps;
+            if(counter->width){
                 // B==0 forwards a dynamic result list up to the current top.
                 // In that form live arguments can extend past maxstacksize.
                 int b=LUAU_INSN_B(instruction);
                 bool pair=b ? b>=3 && reg+2<frame->p->maxstacksize : L->top-frame->base>reg+2;
                 bool hasValue=b ? b>=4 && reg+3<frame->p->maxstacksize : L->top-frame->base>reg+3;
-                if(pair)it->second.observeRange(frame->base+reg+1,steps,hasValue);
+                if(pair)counter->observeRange(frame->base+reg+1,steps,hasValue);
             }
         }
     }
@@ -1399,8 +1503,18 @@ struct Session {
     // remain in virtual frame time; a skipped wait adds only its virtual span.
     std::chrono::steady_clock::time_point wallOrigin=std::chrono::steady_clock::now();
     size_t wallReads=0,lastWallRead=0,frameReads=0,lastFrameRead=0,clockReads=0,lastClockRead=0;
+    // Optional guest clock for paired replays. Host deadlines and CPU
+    // accounting always use the real clocks, independent of this setting.
+    bool replayEpoch=false;
+    // Optional logical time for polling loops. Count guest clock queries,
+    // not VM instructions, since recovered code has a different step count.
+    unsigned replayTickUs=0;
+    double replayElapsed() const {
+        return now+double(wallReads+clockReads-1)*replayTickUs/1000000.0;
+    }
     double wallElapsed(){
         ++wallReads;lastWallRead=steps;
+        if(replayEpoch)return replayElapsed();
         return now+std::chrono::duration<double>(std::chrono::steady_clock::now()-wallOrigin).count();
     }
     long long timestampMs(){return epochMs+static_cast<long long>(wallElapsed()*1000);}
@@ -1475,6 +1589,7 @@ struct Session {
     std::map<std::tuple<int,int,int,int,int>,int> callCounts;
     int callbackDepth=0, fires=0;
     int localPlayerId=0, mouseRef=0;
+    int replayPeers=0;
     int entryScript=0;
     std::unordered_map<string,string> guestFiles;
     size_t guestFileBytes=0;
@@ -1744,7 +1859,15 @@ string observedStack(lua_State* L,string_view kind,int* eventLine=nullptr);
                    ",\"pc\":"+to_string(loc.pc)+",\"line\":"+to_string(loc.line)+"}";
         }
         extra+=s.ir.archive(s.jsonBytes+extra.size()+trail.size()+code.size());
-        std::cout << "{\"seq\":" << std::min(s.events+1,20000)
+        if(s.dynamic)extra+=s.dynamic->report(s.steps,s.jsonBytes+extra.size()+trail.size()+code.size());
+        int seq=std::min(s.events+1,20000);
+#ifdef LOGGER_ISOLATED
+        if(s.replay.enabled){
+            extra+=s.replayReport()+replayCycle(L,s.flushingLimit);
+            seq=s.events?2:1;
+        }
+#endif
+        std::cout << "{\"seq\":" << seq
             << ",\"event\":\"limit\",\"thread\":" << thread << ",\"line\":" << line
             << ",\"reason\":" << quote(message,true) << ",\"observed_steps\":" << s.steps
             << ",\"step_limit\":" << s.limit << ",\"recent_steps\":" << trail << "]" << extra
@@ -1818,7 +1941,38 @@ string observedStack(lua_State* L,string_view kind,int* eventLine) {
                     edge=",\"recent_branch\":{\"proto\":"+std::to_string(last.proto)+
                          ",\"pc\":"+std::to_string(last.branch)+",\"line\":"+std::to_string(last.branchLine)+
                          ",\"destination\":"+std::to_string(last.destination)+
-                         ",\"outcome\":\""+(last.jumped?"jump":"fallthrough")+"\"}";
+                         ",\"outcome\":\""+(last.jumped?"jump":"fallthrough")+"\"";
+                    // Only report the actual successor of this frame's last test.
+                    // A nearby test alone doesn't prove that it guards the call.
+                    if(s.terminal.count && kind=="output"){
+                        const auto& t=s.terminal.rows[(s.terminal.count-1)%BranchTail::capacity];
+                        if(t.thread==last.thread && t.proto==last.proto && t.depth==last.depth &&
+                           t.pc==last.branch && t.target>t.fall && t.target<ci->p->sizecode &&
+                           (t.result!=t.inverted?t.target:t.fall)==last.destination){
+                            int stop=t.target;
+                            if(last.jumped){
+                                stop=-1;
+                                int pos=t.fall;
+                                for(int n=0;n<128 && pos<t.target;++n){
+                                    auto w=ci->p->code[pos];
+                                    auto op=LuauOpcode(LUAU_INSN_OP(w));
+                                    int next=pos+Luau::getOpLength(op);
+                                    if(next==t.target && op==LOP_JUMP)stop=Luau::getJumpTarget(w,pos);
+                                    if(next==t.target && op==LOP_RETURN)stop=ci->p->sizecode;
+                                    pos=next;
+                                }
+                            }
+                            if(pc>=last.destination && pc<stop && stop<=ci->p->sizecode){
+                                edge+=",\"guard\":{\"step\":"+std::to_string(t.step)+
+                                    ",\"result\":"+(t.result?"true":"false")+
+                                    ",\"left\":"+std::to_string(t.left.reg)+
+                                    ",\"right\":"+std::to_string(t.right.reg)+
+                                    ",\"op\":"+quote(t.symbol?t.symbol:"truthy",true)+
+                                    ",\"lhs\":"+quote(t.left.text(),true)+",\"rhs\":"+quote(t.right.text(),true)+"}";
+                            }
+                        }
+                    }
+                    edge+="}";
                 }
             }
         }
@@ -1857,6 +2011,20 @@ string observedStack(lua_State* L,string_view kind,int* eventLine) {
 
 void emit(lua_State* L, const char* kind, const string& code, int line = -1, const string& extra = {}) {
     auto& s = session(L);
+#ifdef LOGGER_ISOLATED
+    if(s.replay.active){
+        if(!s.replay.record(kind,code))stop(s,"replay event budget",L);
+        s.replay.noteTimer(kind,reinterpret_cast<uintptr_t>(lua_getthreaddata(L)),s.now);
+        if(!strcmp(kind,"ui_choices"))s.replay.field(extra);
+        if(!strcmp(kind,"task_wait") || !strcmp(kind,"task_resume"))s.replay.field(extra);
+        // The UI input metadata also carries heap usage before/after
+        // collection. Compare the selected signal, not allocator telemetry.
+        if(!strcmp(kind,"ui_input"))s.replay.field(std::to_string(s.uiChoice));
+        s.replay.checkpoint();
+        ++s.events; // retain logical event ids for model bookkeeping
+        return;
+    }
+#endif
     if (s.events >= 19999) stop(s,"event budget",L);
     if ((s.bytes += code.size()) > 4 * MiB) stop(s,"display budget",L);
     ++s.events;
@@ -1925,6 +2093,9 @@ void emit(lua_State* L, const char* kind, const string& code, int line = -1, con
         if(s.opaqueGeometry && !strcmp(kind,"start"))row+=",\"opaque_geometry\":true";
         if(s.usedApproximation && !strcmp(kind,"error"))row+=",\"used_approximation\":true";
         row+=extra;
+#ifdef LOGGER_ISOLATED
+        if(s.replay.enabled && strcmp(kind,"start"))row+=s.replayReport();
+#endif
         if(!strcmp(kind,"return") || !strcmp(kind,"error") || !strcmp(kind,"suspended"))
             row+=s.urlReport()+s.summaryLoss()+s.comparisonTail()+s.details.report(s.steps);
         if(s.skippedWaits && (!strcmp(kind,"return") || !strcmp(kind,"suspended") || !strcmp(kind,"error")))
@@ -1932,8 +2103,10 @@ void emit(lua_State* L, const char* kind, const string& code, int line = -1, con
         row+=stack;
         row+=",\"code\":";
         appendQuoted(row,code,true);
-        if(s.ir.reason&&(!strcmp(kind,"return")||!strcmp(kind,"error")||!strcmp(kind,"suspended")))
+        if((s.ir.reason||s.ir.needsPool)&&(!strcmp(kind,"return")||!strcmp(kind,"error")||!strcmp(kind,"suspended")))
             row+=s.ir.archive(s.jsonBytes+row.size());
+        if(s.dynamic&&(!strcmp(kind,"return")||!strcmp(kind,"error")||!strcmp(kind,"suspended")))
+            row+=s.dynamic->report(s.steps,s.jsonBytes+row.size());
         row+="}\n";
         s.jsonBytes+=row.size();
         std::cout.write(row.data(),row.size());
@@ -2032,7 +2205,10 @@ static char methodLabelTag;
 void labelMethod(lua_State* L,lua_CFunction fn,int n,const string& expr){
     lua_pushlightuserdata(L,&methodLabelTag);
     lua_pushlstring(L,expr.data(),expr.size());
-    lua_pushcclosure(L,fn,"method",n+2);
+    // debug.info reports the member name. Keep the qualified label for replay.
+    auto dot=expr.rfind('.');
+    const char* label=lua_tostring(L,-1);
+    lua_pushcclosure(L,fn,dot==string::npos?label:label+dot+1,n+2);
 }
 int valueMethod(lua_State* L,const char* base,string_view method,lua_CFunction call,int family){
     lua_pushlstring(L,method.data(),method.size());
@@ -2497,6 +2673,145 @@ int pushSequence(lua_State*,const SequenceValue&);
 #include "layout.inc"
 namespace solid { double volume(const Shape&,V3); }
 #include "physical.inc"
+// Resolve savedpc against this frame's own bytecode. It can point past
+// an AUX word. A different optimization level has unrelated PC offsets.
+string failureSite(lua_State* L){
+    using std::to_string;
+    const auto* frame=L->ci;
+    if(!isLua(frame) || !frame->p || !frame->savedpc || frame->base!=L->base)return {};
+    const auto* p=frame->p;
+    if(p->sizecode<=0 || p->sizecode>262144)return {};
+    const int end=int(frame->savedpc-p->code);
+    if(end<=0 || end>p->sizecode)return {};
+    int pc=-1,join=-1,n=0;
+    std::array<int,16> recent{};
+    for(int i=0;i<p->sizecode;){
+        auto word=p->code[i];
+        auto op=LuauOpcode(LUAU_INSN_OP(word));
+        const int next=i+Luau::getOpLength(op);
+        if(next>p->sizecode)return {};
+        if(next==end)pc=i;
+        if(next<end)recent[n++%16]=i;
+        const int target=Luau::getJumpTarget(word,i);
+        if(target<end)join=std::max(join,target);
+        i=next;
+    }
+    if(pc<0)return {};
+    const auto word=p->code[pc];
+    auto op=LuauOpcode(LUAU_INSN_OP(word));
+    const bool call=op==LOP_CALL || op==LOP_CALLFB;
+    const bool read=op==LOP_GETTABLEKS || op==LOP_GETTABLE || op==LOP_GETTABLEN;
+    const bool write=op==LOP_SETTABLEKS || op==LOP_SETTABLE || op==LOP_SETTABLEN;
+    if(!call && !read && !write)return {};
+    const int reg=call?LUAU_INSN_A(word):LUAU_INSN_B(word);
+    if(reg>=p->maxstacksize || reg+1>=lua_gettop(L))return {};
+    const auto* v=frame->base+reg;
+    if(!ttisnil(v) && !(call && ttistable(v) && !hvalue(v)->metatable))return {};
+    string out=R"(,"failure_site":{"proto":)"+to_string(p->bytecodeid)+
+        R"(,"pc":)"+to_string(pc)+R"(,"register":)"+to_string(reg)+
+        R"(,"operation":")"+(call?"call":read?"index":"assign")+
+        R"(","operand":")"+(ttisnil(v)?"nil":"plain_table")+"\"";
+    // Inspect raw slots only. Do not expose guest keys, invoke a metamethod
+    // or scan an unbounded table while unwinding an error.
+    auto describeTable=[&](const LuaTable* t){
+        if(t->sizearray<=4096 && sizenode(t)<=4096-t->sizearray){
+            int entries=0,functions=0,strings=0,numbers=0;
+            auto visit=[&](const TValue* x,int keyType){
+                if(ttisnil(x))return;
+                ++entries;
+                strings+=keyType==LUA_TSTRING;
+                numbers+=keyType==LUA_TNUMBER;
+                functions+=ttisfunction(x);
+            };
+            for(int i=0;i<t->sizearray;++i)visit(t->array+i,LUA_TNUMBER);
+            for(int i=0;i<sizenode(t);++i)visit(&t->node[i].val,t->node[i].key.tt);
+            out+=R"(,"table_entries":)"+to_string(entries)+R"(,"function_entries":)"+to_string(functions)+
+                 R"(,"string_keys":)"+to_string(strings)+R"(,"number_keys":)"+to_string(numbers);
+        }
+    };
+    if(ttistable(v))describeTable(hvalue(v));
+    // The compiler can copy the first result through locals before a
+    // subsequent call. Follow only straight-line moves and vararg loads
+    // above the tracked slot, stopping at any control-flow join.
+    if(ttistable(v)){
+        const auto& s=session(L);
+        const auto& r=s.tableReturn;
+        int slot=reg,copies=0;
+        for(int j=n-1;j>=0 && j>=n-16;--j){
+            int at=recent[j%16];
+            if(at<join)break;
+            auto ins=p->code[at];
+            auto kind=LuauOpcode(LUAU_INSN_OP(ins));
+            int a=LUAU_INSN_A(ins);
+            if(kind==LOP_GETVARARGS && a>slot)continue;
+            if(kind==LOP_MOVE){
+                if(a==slot){
+                    slot=LUAU_INSN_B(ins);
+                    ++copies;
+                }
+                continue;
+            }
+            if((kind==LOP_CALL || kind==LOP_CALLFB) && a==slot && LUAU_INSN_C(ins)>=2 &&
+               r.step && r.step+size_t(n-j)==s.steps && r.thread==reinterpret_cast<uintptr_t>(L->userdata) &&
+               r.depth==frame-L->base_ci && r.caller==p->bytecodeid && r.dest==slot &&
+               r.next==at+Luau::getOpLength(kind)){
+                out+=R"(,"returned_by":{"proto":)"+to_string(r.proto)+R"(,"pc":)"+to_string(r.pc)+
+                     R"(,"count":)"+to_string(r.count)+R"(,"copies":)"+to_string(copies)+"}";
+            }
+            break;
+        }
+    }
+    // Only describe a direct definition within the same basic block.
+    // Don't cross a branch target, an unknown write or a dynamic call.
+    for(int j=n-1;j>=0 && j>=n-16;--j){
+        const int at=recent[j%16];
+        if(at<join)break;
+        auto ins=p->code[at];
+        auto kind=LuauOpcode(LUAU_INSN_OP(ins));
+        const int a=LUAU_INSN_A(ins);
+        if(kind==LOP_GETVARARGS && a>reg)continue;
+        const char* source=nullptr;
+        switch(kind){
+        case LOP_CALL:case LOP_CALLFB:
+            if(LUAU_INSN_C(ins)>=2)source="call_result";
+            break;
+        case LOP_GETTABLE:case LOP_GETTABLEKS:case LOP_GETTABLEN:source="lookup";break;
+        case LOP_GETGLOBAL:source="global";break;
+        case LOP_GETUPVAL:source="upvalue";break;
+        case LOP_NEWTABLE:case LOP_DUPTABLE:source="new_table";break;
+        case LOP_LOADNIL:source="nil_literal";break;
+        case LOP_MOVE:source="move";break;
+        default:break;
+        }
+        if(!source)break;
+        if(a==reg){
+            out+=R"(,"definition":")"+string(source)+R"(","definition_pc":)"+to_string(at);
+            // Only the immediately preceding read can still have a live,
+            // unmodified receiver. A destination can alias that receiver.
+            if(j==n-1 && (kind==LOP_GETTABLE || kind==LOP_GETTABLEKS || kind==LOP_GETTABLEN)){
+                const int b=LUAU_INSN_B(ins);
+                if(b!=reg && b<p->maxstacksize && b+1<lua_gettop(L) && ttistable(frame->base+b)){
+                    const auto* t=hvalue(frame->base+b);
+                    const char* role=(t==L->gt || t==ci_func(frame)->env)?"environment":
+                        t->metatable?"metatable":"plain_table";
+                    out+=R"(,"lookup_receiver":")"+string(role)+"\"";
+                    if(!t->metatable && t!=L->gt && t!=ci_func(frame)->env){
+                        describeTable(t);
+                        int key=LUAU_INSN_C(ins);
+                        if(kind==LOP_GETTABLEKS)out+=R"(,"lookup_key":"string")";
+                        else if(kind==LOP_GETTABLEN)out+=R"(,"lookup_key":"number")";
+                        else if(key!=reg && key<p->maxstacksize && key+1<lua_gettop(L))
+                            out+=R"(,"lookup_key":)"+quote(lua_typename(L,ttype(frame->base+key)),true);
+                    }
+                }
+            }
+            break;
+        }
+        if(kind==LOP_CALL || kind==LOP_CALLFB)break;
+    }
+    return out+"}";
+}
+
 // Serialize only executed instructions, and only on an error boundary.
 string operationTail(lua_State* L,const Session& s){
     if(!s.json || !s.steps)return {};
@@ -2620,7 +2935,11 @@ void checkLocalMember(lua_State* L,int id,string_view key){
     }
     if(s.inferMembers)return;
     const auto& cls=s.classes.at(id);
-    if(!it->second.local && cls!="DataModel" && cls!="Workspace")return;
+    // The normal symbolic profile can stand in for unobserved replicated
+    // children. A closed service tree has already resolved named children
+    // before this lookup, so a missing field must raise just like a method.
+    if(!it->second.local && cls!="DataModel" && cls!="Workspace" &&
+       !(s.strictServices && serviceName(cls)))return;
     if(!catalog(classesDB,cls) || declaresMember(cls,key))return;
     engineError(L,"%s is not a valid member of %s \"%s\"",string(key.substr(0,256)).c_str(),
         cls.c_str(),it->second.name.c_str());
@@ -2811,7 +3130,7 @@ int readMethod(lua_State* L,const char* family,const string& path,const string& 
     }else{
         lua_pushvalue(L,2);
         lua_pushstring(L,family);
-        lua_pushcclosure(L,extractedMethod,"method",2);
+        lua_pushcclosure(L,extractedMethod,lua_tostring(L,-2),2);
         s.methodRefs.emplace(key,lua_ref(L,-1));
         s.builtinNames.emplace(lua_topointer(L,-1),path);
     }
@@ -3013,6 +3332,14 @@ int readField(lua_State* L) {
     if(session(L).classes.count(id) && lua_type(L,2)==LUA_TSTRING){
         auto& cls=session(L).classes.at(id);
         auto key=bytes(L,2);
+        if(cls=="Players" && key=="NumPlayers"){
+            auto& s=session(L);
+            auto& ids=s.children[id];
+            lua_pushinteger(L,int(std::count_if(ids.begin(),ids.end(),[&](int child){return s.classes.at(child)=="Player";})));
+            emit(L,"read","do local _ = "+path+" end",-1,scalarMeta(L));
+            rememberResult(L,path);
+            return 1;
+        }
         if((cls=="Camera" || cls=="PlayerMouse") && !session(L).views.empty()){
             int n=camera::readInput(L,cls,key,path);
             if(n>=0)return n;
@@ -3794,6 +4121,15 @@ int invokeObject(lua_State* L, const char* method) {
             if(cls=="DataModel" && (op=="HttpGet" || op=="HttpGetAsync" || op=="HttpPost" || op=="HttpPostAsync")){
                 return httpResponse(L,op,2,call,originMeta(inputs,partial));
             }
+            // An isolated idle trial can record attempted input as an inert
+            // observation. Never dispatch it to a device or the host.
+            if(cls=="VirtualUser" && s.uiChoice && s.callbackDepth &&
+               s.signalLabels.count(s.uiChoice) && s.signalLabels.at(s.uiChoice)=="Idled" &&
+               (op=="CaptureController" || op=="ClickButton1" || op=="ClickButton2" ||
+                op=="Button1Down" || op=="Button1Up" || op=="Button2Down" || op=="Button2Up")){
+                emit(L,"call",call+" -- simulated, no host input",-1,R"(,"simulated":true)");
+                return 0;
+            }
 #endif
             if(auto capability=serviceValues::requiredCapability(cls,op))
                 engineError(L,"The current thread cannot call '%s' (lacking capability %s)",method,capability);
@@ -4142,6 +4478,17 @@ int output(lua_State* L) {
     emit(L,"output",string(lua_tostring(L,lua_upvalueindex(1)))+"("+args+")",-1,originMeta(inputs,partial));
     return 0;
 }
+#ifdef LOGGER_ISOLATED
+// Match Studio's errors at the call site. Removing these globals changes
+// the branch taken by scripts that check for their presence first.
+int restrictedEnvironment(lua_State* L) {
+    engineError(L,"The current thread cannot call '%s' - the target uses APIs not available in the current sandbox",
+                lua_tostring(L,lua_upvalueindex(1)));
+}
+int restrictedLoadstring(lua_State* L) {
+    engineError(L,"loadstring() is not available");
+}
+#endif
 int blocked(lua_State* L) {
     Sources inputs;
     bool partial=false;
@@ -4192,6 +4539,10 @@ int compileLocalSource(lua_State* L){
         stop(s,"loadstring compile budget",L);
     unsigned chunk=++s.compiledChunks;
     s.sourceRemaining-=n;
+    if(s.replay.active){
+        s.replay.field("chunk");
+        s.replay.field(string_view(data,n));
+    }
     if(double(std::clock())/CLOCKS_PER_SEC>=s.cpuSeconds)stop(s,"CPU budget",L);
     string meta=R"(,"operation":"loadstring","chunk":)"+std::to_string(chunk)+blockedPreview(L);
     if(n && (static_cast<unsigned char>(*data)==27 || *data==0 || std::memchr(data,0,n))){
@@ -4205,7 +4556,9 @@ int compileLocalSource(lua_State* L){
     string name(label,std::min<size_t>(128,length));
     // Compiling returns a closure. The guest decides whether and when to
     // call it. Keep the same VM, globals, threads, allocator and step meter.
-    auto code=Luau::compile(string(data,n),*s.chunkOptions);
+    bool reused=false;
+    auto code=compileSource(string(data,n),*s.chunkOptions,reused);
+    if(reused)meta+=R"(,"local_register_reuse":true)";
     if(double(std::clock())/CLOCKS_PER_SEC>=s.cpuSeconds)stop(s,"CPU budget",L);
     // The caller may have installed global metamethods. Avoid resolving
     // imports eagerly or treating mutable global bindings as constant.
@@ -4218,7 +4571,7 @@ int compileLocalSource(lua_State* L){
     }
     // A Clean retry can spend two retry slots in ONE process. This
     // ceiling is absolute process CPU time, never a new clock per load.
-    if(s.pooledRetry)s.cpuSeconds=20.0;
+    if(s.pooledRetry && !s.replay.enabled)s.cpuSeconds=20.0;
     auto entry=clvalue(L->top-1)->l.p;
     // Eager chunks each start prototype numbering at zero. Give them a
     // disjoint range so that stack/branch records never alias the parent.
@@ -4233,6 +4586,27 @@ int compileLocalSource(lua_State* L){
     }
     if(s.coverage.ready)s.coverage.prepare(entry);
     if(s.ir.enabled)s.ir.append(entry,s.nextPrototype);
+    // Desktop-only recovery. Keep the normal event preview small, and
+    // retain complete text only if JSON encoding preserves every byte.
+    if(s.retainChunks && n<=256*1024 && n<=MiB-s.retainedChunkBytes &&
+       (n>8192 || meta.find("\"preview_omitted\":true")!=string::npos || std::memchr(data,'\r',n))){
+        const string_view text(data,n);
+        size_t i=0;
+        while(i<n){
+            const unsigned char c=text[i];
+            if(c=='\n'||c=='\r'||c=='\t'||(c>=32&&c<127)){++i;continue;}
+            const auto width=visibleUtf8(text,i);
+            if(!width)break;
+            i+=width;
+        }
+        if(i==n){
+            auto encoded=quote(text,true);
+            if(encoded.size()<=MiB-s.retainedChunkBytes){
+                s.retainedChunkBytes+=encoded.size();
+                meta+=",\"chunk_source\":"+encoded;
+            }
+        }
+    }
     emit(L,"source_load","-- loadstring: "+std::to_string(n)+" bytes",-1,meta+
          R"(,"compiled":true,"entry_proto":)"+std::to_string(base)+
          R"(,"prototype_count":)"+std::to_string(s.nextPrototype-base));
@@ -4258,6 +4632,284 @@ string failedLengthInput(lua_State* L){
     addProducer(s,ids,obj->id);
     if(ids.empty())return {};
     return R"(,"failed_operation":"length")"+originMeta(ids);
+}
+// Read only a witnessed failed CALL before the protected frame unwinds.
+// Never invoke guest code or re-read a global to reconstruct its value.
+string caughtLiteral(lua_State* L,const TValue* v,int depth,int& budget,std::set<const LuaTable*>& seen){
+    if(--budget<0)return {};
+    if(ttisnumber(v)&&std::isfinite(nvalue(v)))return numberText(nvalue(v));
+    if(ttisboolean(v))return bvalue(v)?"true":"false";
+    if(ttisstring(v)&&tsvalue(v)->len<=96)return quote(string_view(svalue(v),tsvalue(v)->len));
+    if(!ttistable(v)||depth>=3)return {};
+    auto t=hvalue(v);
+    if(t->metatable||t->sizearray>64||sizenode(t)>64||!seen.insert(t).second)return {};
+    std::vector<string> fields;
+    auto append=[&](string key,const TValue* value){
+        if(key.empty()||fields.size()>=12)return false;
+        auto text=caughtLiteral(L,value,depth+1,budget,seen);
+        if(text.empty())return false;
+        fields.push_back("["+key+"] = "+text);
+        return true;
+    };
+    for(int i=0;i<t->sizearray;++i)
+        if(!ttisnil(t->array+i)&&!append(std::to_string(i+1),t->array+i))return {};
+    for(int i=0;i<sizenode(t);++i){
+        auto node=t->node+i;
+        if(ttisnil(&node->val))continue;
+        TValue key;
+        getnodekey(L,&key,node);
+        if(ttistable(&key)||!append(caughtLiteral(L,&key,depth+1,budget,seen),&node->val))return {};
+    }
+    std::sort(fields.begin(),fields.end());
+    string out="{";
+    for(auto& field:fields){if(out.size()>1)out+=", ";out+=field;}
+    return out.size()<512?out+"}":string();
+}
+string caughtArgs(lua_State* L,int base,int argc){
+    string args;
+    int budget=40;
+    std::set<const LuaTable*> seen;
+    for(int j=0;j<std::min(argc,6);++j){
+        if(j)args+=", ";
+        int idx=base+j;
+        int type=lua_type(L,idx);
+        if(type==LUA_TSTRING)args+=displayString(L,idx,96);
+        else if(type==LUA_TNUMBER)args+=numberText(lua_tonumber(L,idx));
+        else if(type==LUA_TBOOLEAN)args+=lua_toboolean(L,idx)?"true":"false";
+        else if(type==LUA_TNIL)args+="nil";
+        else if(type==LUA_TTABLE){
+            auto text=caughtLiteral(L,L->base+idx-1,0,budget,seen);
+            args+=text.empty()?"<table>":text;
+        }
+        else args+="<"+string(lua_typename(L,type))+">";
+    }
+    if(argc>6)args+=", ...";
+    return args;
+}
+// Resolve a definition within a single basic block. A nested argument call
+// may consume the trail but cannot overwrite lower, uncaptured slots.
+string caughtName(lua_State* L,const CallInfo* f,int pc,int target,int live){
+    using std::to_string;
+    auto p=f->p;
+    auto id=[](const TString* t)->string{
+        if(!t||t->len>64)return {};
+        string_view n(getstr(t),t->len);
+        return identifier(n)?string(n):string();
+    };
+    auto local=[&](int r,int pos)->string{
+        for(int j=0;j<std::min(p->sizelocvars,512);++j){
+            const auto& x=p->locvars[j];
+            if(x.reg==r&&x.startpc<=pos&&pos<x.endpc)return id(x.varname);
+        }
+        return {};
+    };
+    string fallback=local(target,pc);
+    if(p->sizecode>32768)return fallback;
+    std::array<int,32> history{};
+    int n=0,join=-1;
+    for(int j=0;j<p->sizecode;){
+        auto ins=p->code[j];
+        int dest=Luau::getJumpTarget(ins,j);
+        if(dest<=pc)join=std::max(join,dest);
+        if(j<pc)history[n++%32]=j;
+        j+=Luau::getOpLength(LuauOpcode(LUAU_INSN_OP(ins)));
+    }
+    auto key=[&](unsigned k)->string{
+        return k<unsigned(p->sizek)&&ttisstring(p->k+k)?id(tsvalue(p->k+k)):string();
+    };
+    int floor=live;
+    std::array<bool,256> changed{};
+    for(int i=n-1;i>=0&&i>=n-32;--i){
+        int at=history[i%32];
+        if(at<join)break;
+        auto ins=p->code[at];
+        int a=LUAU_INSN_A(ins),b=LUAU_INSN_B(ins),c=LUAU_INSN_C(ins);
+        auto op=LuauOpcode(LUAU_INSN_OP(ins));
+        if(op==LOP_CALL||op==LOP_CALLFB||op==LOP_GETVARARGS){
+            if(a<=target)break;
+            floor=std::min(floor,a);
+            continue;
+        }
+        if(op!=LOP_MOVE&&op!=LOP_GETGLOBAL&&op!=LOP_GETIMPORT&&op!=LOP_GETUPVAL&&
+           op!=LOP_GETTABLE&&op!=LOP_GETTABLEKS&&op!=LOP_GETTABLEN&&op!=LOP_LOADK&&
+           op!=LOP_LOADN&&op!=LOP_LOADNIL&&op!=LOP_LOADB&&!(op>=LOP_ADD&&op<=LOP_POWK))break;
+        changed[a]=true;
+        if(a!=target)continue;
+        if(op==LOP_MOVE){
+            target=b;
+            auto label=local(b,at);
+            if(!label.empty())fallback=label;
+            continue;
+        }
+        if(op==LOP_GETGLOBAL)return key(p->code[at+1]);
+        if(op==LOP_GETUPVAL&&b<p->sizeupvalues)return id(p->upvalues[b]);
+        if(op==LOP_GETIMPORT){
+            unsigned aux=p->code[at+1];
+            string name;
+            for(unsigned j=0;j<aux>>30;++j){
+                auto part=key((aux>>(20-10*j))&1023);
+                if(part.empty())return fallback;
+                if(j)name+=".";
+                name+=part;
+            }
+            return name;
+        }
+        if(op==LOP_GETTABLE||op==LOP_GETTABLEKS||op==LOP_GETTABLEN){
+            auto base=local(b,at);
+            if(base.empty())base="r"+to_string(b);
+            if(op==LOP_GETTABLEN)return base+"["+to_string(c+1)+"]";
+            if(op==LOP_GETTABLEKS){
+                auto field=key(p->code[at+1]);
+                if(!field.empty())return base+"."+field;
+            }else if(c<floor&&!changed[c]){
+                auto v=f->base+c;
+                for(auto u=L->openupval;u&&u->v>=v;u=u->u.open.threadnext)
+                    if(u->v==v)return fallback;
+                if(ttisnumber(v)&&std::abs(nvalue(v))<=9007199254740991.0)return base+"["+numberText(nvalue(v))+"]";
+                if(ttisstring(v)){
+                    auto field=id(tsvalue(v));
+                    if(!field.empty())return base+"."+field;
+                }
+            }
+        }
+        break;
+    }
+    return fallback;
+}
+string caughtCall(lua_State* L,string& extra){
+    using std::to_string;
+    auto& s=session(L);
+    auto f=L->ci;
+    if(!s.json||!s.steps||L->base!=f->base)return {};
+    auto failure=[&](string op,string expr,int count){
+        extra=R"(,"failed_operation":)"+quote(op,true)+R"(,"failed_call":)"+quote(expr,true)+
+              R"(,"argument_count":)"+to_string(count);
+        return " | attempted "+expr;
+    };
+    auto instanceName=[&](int index)->string{
+        auto o=object(L,index);
+        return o&&s.tree.count(o->id)&&s.names.count(o->id)?s.names.at(o->id):string();
+    };
+    if(!isLua(f)){
+        if(!iscfunction(f->func))return {};
+        const auto host=clvalue(f->func)->c.f;
+        int top=lua_gettop(L);
+        if(top>=2&&(host==method||host==extractedMethod||host==readField)){
+            auto base=instanceName(1);
+            if(!base.empty()){
+                if(host==method||host==extractedMethod){
+                    auto key=host==method?lua_namecallatom(L,nullptr):lua_tostring(L,lua_upvalueindex(1));
+                    if(key&&identifier(key))return failure("method",base+":"+key+"("+caughtArgs(L,2,top-2)+")",top-2);
+                }else if(top==3&&lua_type(L,2)==LUA_TSTRING&&identifier(bytes(L,2)))
+                    return failure("read",base+"."+string(bytes(L,2)),0);
+            }
+        }
+        // A rejected C function leaves the copied function and environment
+        // above the two original arguments before luaL_error pushes its message.
+        if(host==s.sources.envFn&&top>=3&&lua_istable(L,2)){
+            auto target=lua_isfunction(L,1)?"targetFunction":caughtArgs(L,1,1);
+            auto known=s.builtinNames.find(lua_topointer(L,1));
+            if(lua_isfunction(L,1)&&known!=s.builtinNames.end())target=known->second;
+            return failure("environment","setfenv("+target+", environment)",2);
+        }
+        if(host==s.sources.errorFn){
+            extra=R"(,"error_host":"error")";
+            return {};
+        }
+        if(host!=s.sources.pcallFn||lua_gettop(L)<2||!lua_isnil(L,1))return {};
+        int argc=lua_gettop(L)-2;
+        string call="pcall(nil"+(argc?", "+caughtArgs(L,2,argc):string())+")";
+        extra=R"(,"failed_operation":"call","failed_call":)"+quote(call,true)+
+            R"(,"argument_count":)"+to_string(argc);
+        return " | attempted "+call;
+    }
+    if(!f->p||!f->savedpc)return {};
+    auto p=f->p;
+    const auto& site=s.trail[(s.steps-1)%Session::trailSize];
+    auto same=[&](const StepLocation& x){
+        return x.thread==reinterpret_cast<uintptr_t>(L->userdata)&&x.depth==f-L->base_ci&&
+            x.proto==p->bytecodeid&&x.pc>=0&&x.pc<p->sizecode;
+    };
+    auto op=LuauOpcode(LUAU_INSN_OP(site.word));
+    if(same(site)&&op==LOP_SETTABLE&&site.pc+1==f->savedpc-p->code){
+        int a=LUAU_INSN_A(site.word),b=LUAU_INSN_B(site.word),c=LUAU_INSN_C(site.word);
+        if(std::max({a,b,c})<lua_gettop(L)-1&&lua_isnil(L,b+1)&&lua_isnil(L,c+1)&&lua_isnil(L,a+1))
+            return failure("write","(nil)[nil] = nil",0);
+    }
+    if(same(site)&&op==LOP_GETTABLE&&site.pc+1==f->savedpc-p->code){
+        int b=LUAU_INSN_B(site.word),c=LUAU_INSN_C(site.word);
+        if(std::max(b,c)<lua_gettop(L)-1&&lua_isnil(L,b+1)&&lua_isnil(L,c+1))
+            return failure("read","(nil)[nil]",0);
+    }
+    if(!same(site)||(op!=LOP_CALL&&op!=LOP_CALLFB)||
+       site.pc+Luau::getOpLength(op)!=f->savedpc-p->code)return {};
+    int a=LUAU_INSN_A(site.word),argc=site.callArgs;
+    if(argc<0||a>=p->maxstacksize||a+1+argc>=lua_gettop(L))return {};
+    if(site.firstType==3+LUA_TUSERDATA){
+        auto base=instanceName(a+1);
+        if(!base.empty())return failure("instance",base+"("+caughtArgs(L,a+2,argc)+")",argc);
+    }
+    if(site.firstType!=3+LUA_TNIL||!ttisnil(f->base+a))return {};
+    auto key=[&](unsigned k)->string{
+        if(k>=unsigned(p->sizek)||!ttisstring(p->k+k))return {};
+        auto t=tsvalue(p->k+k);
+        string_view name(getstr(t),t->len);
+        return name.size()<=64&&identifier(name)?string(name):string();
+    };
+    string name;
+    int slot=a,next=site.pc;
+#ifdef LOGGER_ISOLATED
+    if(s.compact)goto done;
+#endif
+    for(size_t d=2;d<=Session::trailSize&&d<=s.steps;++d){
+        const auto& prev=s.trail[(s.steps-d)%Session::trailSize];
+        auto k=LuauOpcode(LUAU_INSN_OP(prev.word));
+        if(!same(prev)||prev.pc+Luau::getOpLength(k)!=next)break;
+        next=prev.pc;
+        int dest=LUAU_INSN_A(prev.word);
+        if(k==LOP_GETVARARGS&&dest>slot)continue;
+        switch(k){
+        case LOP_LOADK:case LOP_LOADN:case LOP_LOADNIL:case LOP_LOADB:case LOP_GETUPVAL:
+        case LOP_MOVE:case LOP_GETGLOBAL:case LOP_GETTABLEKS:case LOP_GETIMPORT:case LOP_GETTABLE:
+            break;
+        default:goto done;
+        }
+        if(dest!=slot)continue;
+        if(k==LOP_MOVE){slot=LUAU_INSN_B(prev.word);continue;}
+        if(k==LOP_GETGLOBAL||k==LOP_GETTABLEKS){
+            name=key(p->code[next+1]);
+            if(!name.empty()&&k==LOP_GETTABLEKS)name="r"+to_string(LUAU_INSN_B(prev.word))+"."+name;
+        }else if(k==LOP_GETIMPORT){
+            unsigned aux=p->code[next+1];
+            for(unsigned j=0;j<(aux>>30);++j){
+                auto part=key((aux>>(20-10*j))&1023);
+                if(part.empty()){name.clear();break;}
+                if(j)name+=".";
+                name+=part;
+            }
+        }
+        break;
+    }
+done:
+    if(name.empty()||name.find('.')!=string::npos){
+        auto resolved=caughtName(L,f,site.pc,a,lua_gettop(L)-1);
+        if(!resolved.empty())name=resolved;
+    }
+    if(name.empty()&&site.pc>0){
+        auto prev=p->code[site.pc-1];
+        auto& loc=s.trail[(s.steps+Session::trailSize-2)%Session::trailSize];
+        if(s.steps>1&&same(loc)&&loc.pc==site.pc-1&&LUAU_INSN_A(prev)==a&&
+           LUAU_INSN_OP(prev)==LOP_GETVARARGS&&LUAU_INSN_B(prev)==2&&p->is_vararg)
+            return failure("vararg","(...)("+caughtArgs(L,a+2,argc)+")",argc);
+        if(s.steps>1&&same(loc)&&loc.pc==site.pc-1&&LUAU_INSN_A(prev)==a&&LUAU_INSN_OP(prev)==LOP_LOADNIL)
+            return failure("literal","(nil)("+caughtArgs(L,a+2,argc)+")",argc);
+    }
+    if(name.empty())name="r"+to_string(a);
+    string call=name+"("+caughtArgs(L,a+2,argc)+")";
+    extra=R"(,"failed_operation":"call","failed_call":)"+quote(call,true)+
+        R"(,"call_proto":)"+to_string(site.proto)+R"(,"call_pc":)"+to_string(site.pc)+
+        R"(,"argument_count":)"+to_string(argc)+s.origins.report(s.steps);
+    return " | attempted "+call+" [nil, proto "+to_string(site.proto)+" pc "+to_string(site.pc)+"]";
 }
 void protectedError(lua_State* L) {
     auto& s=session(L);
@@ -4285,7 +4937,17 @@ void protectedError(lua_State* L) {
     case LUA_TNIL: detail="nil";break;
     default: detail="<"+label+">";break;
     }
-    emit(L,"protected_error","-- protected error: "+detail,-1,",\"error_type\":"+quote(label)+
+    string extra;
+    detail+=caughtCall(L,extra);
+    for(auto ci=L->ci;ci>L->base_ci;--ci){
+        if(!iscfunction(ci->func))continue;
+        if(clvalue(ci->func)->c.f==s.sources.pcallFn){
+            extra+=R"(,"protected_by":"pcall")";
+            break;
+        }
+        if(clvalue(ci->func)->c.f==s.sources.xpcallFn||ci->flags&(LUA_CALLINFO_HANDLE|LUA_CALLINFO_PCALL))break;
+    }
+    emit(L,"protected_error","-- protected error: "+detail,-1,extra+",\"error_type\":"+quote(label)+
         ",\"vm_depth\":"+std::to_string(depth)+",\"error_step\":"+std::to_string(s.steps)+failedLengthInput(L));
 }
 
@@ -4530,8 +5192,28 @@ void step(lua_State* L, lua_Debug* ar) {
 #ifdef LOGGER_ISOLATED
     if(s.compact){
         ++s.steps;
+        if(s.json&&s.origins.active(s.steps)){
+            // Compact dispatch normally omits the trail. Keep evidence only
+            // while the bounded origin window already visits each opcode.
+            const auto* f=L->ci;
+            const auto pc=f->savedpc-1;
+            auto& slot=s.trail[(s.steps-1)%Session::trailSize];
+            slot={reinterpret_cast<uintptr_t>(L->userdata),f->p->bytecodeid,int(pc-f->p->code),
+                  ar->currentline,int(f-L->base_ci),*pc};
+            slot.operands(f,s,int(L->top-f->base));
+            s.origins.visit(L,s.steps);
+        }
         if(s.details.active(s.steps))s.details.visit(L,ar->currentline,s.steps,s.events);
-        s.boundary=s.details.active(s.steps+1)?s.steps:std::min(s.limit,(s.steps+65535)&~size_t(65535));
+        if(s.dynamic){
+            auto frame=L->ci;
+            const auto pc=frame->savedpc-1;
+            s.dynamic->visit(L,*pc,int(pc-frame->p->code),s.steps);
+        }
+        s.boundary=(s.json&&s.origins.active(s.steps+1))||s.details.active(s.steps+1)?s.steps:std::min(s.limit,(s.steps+65535)&~size_t(65535));
+        if(s.origins.focus>s.steps)s.boundary=std::min(s.boundary,s.origins.focus-1);
+        if(s.details.focus>s.steps)s.boundary=std::min(s.boundary,s.details.focus-1);
+        if(s.details.enabled && !s.details.focus && !s.details.clipped)
+            s.boundary=std::min(s.boundary,s.details.nextWindow-1);
         return;
     }
 #endif
@@ -4547,7 +5229,9 @@ void step(lua_State* L, lua_Debug* ar) {
         slot.operands(frame,s,int(L->top-frame->base));
     }
     ++s.steps;
-    if(s.details.due(s.steps,*pc))s.details.visit(L,ar->currentline,s.steps,s.events);
+    if(s.json&&s.origins.active(s.steps))s.origins.visit(L,s.steps);
+    if(s.details.active(s.steps))s.details.visit(L,ar->currentline,s.steps,s.events);
+    if(s.dynamic)s.dynamic->visit(L,*pc,int(pc-p->code),s.steps);
     if(s.vm.due(s.steps))s.vm.visit(s,frame,thread,int(frame-L->base_ci),int(pc-p->code),s.events,s.steps,int(L->top-frame->base));
     if(s.ir.enabled) s.ir.visit(p,int(pc-p->code),s.events);
     if(s.json)s.terminal.observe(frame,thread,int(frame-L->base_ci),int(pc-p->code),*pc,s.steps);
@@ -4664,6 +5348,12 @@ int guestGlobals(lua_State* L){
     emit(L,"call","getgenv() -- guest environment");
     return 1;
 }
+int guestIdentity(lua_State* L){
+    emit(L,"call","identifyexecutor() -- simulated luaRE profile");
+    lua_pushliteral(L,"luaRE");
+    lua_pushliteral(L,"simulated");
+    return 2;
+}
 int guestFile(lua_State* L){
     auto& s=session(L);
     bool write=lua_toboolean(L,lua_upvalueindex(1));
@@ -4711,7 +5401,7 @@ int virtualTimestamp(lua_State* L){lua_pushnumber(L,session(L).epochMs/1000.0+se
 int virtualClock(lua_State* L){
     auto& s=session(L);
     ++s.clockReads;s.lastClockRead=s.steps;
-    lua_pushnumber(L,lua_clock()+s.now);
+    lua_pushnumber(L,s.replayTickUs?s.replayElapsed():lua_clock()+s.now);
     return 1;
 }
 int virtualTime(lua_State* L){
@@ -4811,7 +5501,15 @@ void prepare(lua_State* L, Session& s) {
         lua_setglobal(L, name);
     }
 #ifdef LOGGER_ISOLATED
-    if(s.localSource)lua_pushcfunction(L, compileLocalSource, "loadstring");
+    if(s.studioRestrictedGlobals){
+        for(auto name:{"getfenv","setfenv"}){
+            lua_pushstring(L,name);
+            lua_pushcclosure(L,restrictedEnvironment,name,1);
+            lua_setglobal(L,name);
+        }
+        lua_pushcfunction(L,restrictedLoadstring,"loadstring");
+    }
+    else if(s.localSource)lua_pushcfunction(L, compileLocalSource, "loadstring");
     else
 #endif
     lua_pushcfunction(L, blocked, "loadstring");
@@ -4990,9 +5688,16 @@ void prepare(lua_State* L, Session& s) {
     lua_getfield(L,-1,"clear");s.sources.clearFn=lua_tocfunction(L,-1);lua_pop(L,1);
     lua_getfield(L,-1,"clone");s.sources.cloneFn=lua_tocfunction(L,-1);lua_pop(L,1);
     lua_getglobal(L,"rawset");s.sources.rawWrite=lua_tocfunction(L,-1);lua_pop(L,1);
+    s.origins.rawWrite=s.sources.rawWrite;s.origins.clearFn=s.sources.clearFn;
+    s.origins.moveFn=s.sources.moveFn;s.origins.insertFn=s.sources.insertFn;s.origins.removeFn=s.sources.removeFn;
+#ifndef LOGGER_ISOLATED
+    s.origins.until=s.limit;
+#endif
     lua_getglobal(L,"rawget");s.sources.rawRead=lua_tocfunction(L,-1);lua_pop(L,1);
+    lua_getglobal(L,"setfenv");s.sources.envFn=lua_tocfunction(L,-1);lua_pop(L,1);
     lua_getglobal(L,"error");s.sources.errorFn=lua_tocfunction(L,-1);lua_pop(L,1);
     lua_getglobal(L,"pcall");s.sources.pcallFn=lua_tocfunction(L,-1);lua_pop(L,1);
+    lua_getglobal(L,"xpcall");s.sources.xpcallFn=lua_tocfunction(L,-1);lua_pop(L,1);
     lua_getfield(L,-1,"unpack");s.sources.unpackFn=lua_tocfunction(L,-1);lua_pop(L,2);
 #if defined(LOGGER_ISOLATED) || defined(_WIN32)
     prepareExtensions(L);
@@ -5052,6 +5757,7 @@ void prepare(lua_State* L, Session& s) {
     }
 #endif
     if(s.profile.executor){
+        lua_pushcfunction(L,guestIdentity,"identifyexecutor");lua_setglobal(L,"identifyexecutor");
         lua_pushcfunction(L,guestGlobals,"getgenv");lua_setglobal(L,"getgenv");
         lua_pushcfunction(L,guestRequest,"request");lua_setglobal(L,"request");
         for(bool write:{false,true}){
@@ -5065,6 +5771,21 @@ void prepare(lua_State* L, Session& s) {
         || s.effectsOnly
 #endif
     ))s.details.prepare(L);
+    if(s.details.enabled && !s.details.focus
+#ifdef LOGGER_ISOLATED
+       && !s.replay.enabled
+#endif
+    ){
+        s.dynamic=std::make_unique<DynamicTrace>();
+    }
+    if(s.json){
+        lua_callbacks(L)->onallocate=[](lua_State* thread,void* block,size_t,size_t,uint8_t,int type,int){
+            auto& state=*static_cast<Session*>(thread->global->cb.userdata);
+            if(type==LUA_TTABLE)state.origins.allocated(block);
+            if(state.dynamic&&(type==LUA_TTABLE || type==LUA_TUPVAL))
+                state.dynamic->allocated(block);
+        };
+    }
     luaL_sandbox(L);
     luaL_sandboxthread(L);
     // Roblox shared globals are per run. Never unfreeze library tables.
@@ -5110,12 +5831,59 @@ int mainImpl(int argc, char** argv) {
         if(arg=="--stub-input"){s.stubInput=true;continue;}
         if(arg=="--ui-choice" && i+1<argc){
             string_view value=argv[++i];
-            auto n=std::from_chars(value.data(),value.data()+value.size(),s.uiChoice);
-            if(n.ec!=std::errc() || n.ptr!=value.data()+value.size() || s.uiChoice<=0)return 2;
+            int choice=0;
+            auto n=std::from_chars(value.data(),value.data()+value.size(),choice);
+            if(n.ec!=std::errc() || n.ptr!=value.data()+value.size() || choice<=0 || s.uiChoices.size()>=4)return 2;
+            s.uiChoices.push_back(choice);
             continue;
         }
+        if(arg=="--inspect-next-menu"){s.inspectNext=true;continue;}
+        if(arg=="--input-after-ms" && i+1<argc){
+            if(s.inputAfterMs)return 2;
+            string_view value=argv[++i];
+            auto end=value.data()+value.size();
+            auto n=std::from_chars(value.data(),end,s.inputAfterMs);
+            if(n.ec!=std::errc()||n.ptr!=end||!s.inputAfterMs||s.inputAfterMs>3600000)return 2;
+            continue;
+        }
+        if(arg=="--replay-peers" && i+1<argc){
+            if(s.replayPeers)return 2;
+            string_view value=argv[++i];
+            auto end=value.data()+value.size();
+            auto parsed=std::from_chars(value.data(),end,s.replayPeers);
+            if(parsed.ec!=std::errc() || parsed.ptr!=end || s.replayPeers<1 || s.replayPeers>11)return 2;
+            continue;
+        }
+        if(arg=="--replay-frame-hz" && i+1<argc){
+            string_view value=argv[++i];
+            if(s.frameHzSet || (value!="30" && value!="60"))return 2;
+            s.frameHzSet=true;
+            s.frameHz=value=="30"?30:60;
+            continue;
+        }
+        if(arg=="--replay-tick-us"&&i+1<argc){
+            string_view value=argv[++i];
+            auto end=value.data()+value.size();
+            if(s.replayTickUs)return 2;
+            auto parsed=std::from_chars(value.data(),end,s.replayTickUs);
+            if(parsed.ec!=std::errc()||parsed.ptr!=end||!s.replayTickUs||s.replayTickUs>1000000)return 2;
+            continue;
+        }
+        if(arg=="--replay-epoch-ms"&&i+1<argc){
+            string_view value=argv[++i];
+            auto end=value.data()+value.size();
+            auto parsed=std::from_chars(value.data(),end,s.epochMs);
+            if(s.replayEpoch||parsed.ec!=std::errc()||parsed.ptr!=end||
+               s.epochMs<0||s.epochMs>253402300799999LL)return 2;
+            s.replayEpoch=true;
+            continue;
+        }
+        if(arg=="--replay-events"){s.replay.enabled=true;continue;}
+        if(arg=="--long-timers"){s.longTimers=true;continue;}
+        if(arg=="--long-compute"){s.longCompute=true;continue;}
         if(arg=="--pooled-retry"){s.pooledRetry=true;continue;}
         if(arg=="--local-source"){s.localSource=true;continue;}
+        if(arg=="--retain-chunks"){s.retainChunks=true;continue;}
         if(arg=="--probe-arg"&&i+1<argc){
             probe=argv[++i];
             if(probe!="true"&&probe!="false"){
@@ -5128,10 +5896,25 @@ int mainImpl(int argc, char** argv) {
         if(arg=="--opaque-geometry"){s.opaqueGeometry=true;continue;}
         if(arg=="--float-angle"){s.floatAngle=true;continue;}
         if(arg=="--compact"){s.compact=true;continue;}
+        if(arg=="--origin-from" && i+1<argc){
+            string_view v=argv[++i];
+            auto n=std::from_chars(v.data(),v.data()+v.size(),s.origins.focus);
+            if(n.ec!=std::errc()||n.ptr!=v.data()+v.size()||!s.origins.focus)return 2;
+            continue;
+        }
+        if(arg=="--detail-from" && i+1<argc){
+            string_view v=argv[++i];
+            auto end=v.data()+v.size();
+            auto n=std::from_chars(v.data(),end,s.details.focus);
+            if(n.ec!=std::errc() || n.ptr!=end || !s.details.focus)return 2;
+            continue;
+        }
         if(arg=="--effects-only"){s.effectsOnly=true;continue;}
         if(arg=="--branch-window"){s.terminal.keepBranches=true;continue;}
         if(arg=="--retain-inputs"){s.retainInputs=true;continue;}
         if(arg=="--optimize"){optimization=1;continue;}
+        if(arg=="--strict-services"){s.strictServices=true;continue;}
+        if(arg=="--studio-restricted-globals"){s.studioRestrictedGlobals=true;continue;}
 #endif
         if(arg=="--deferred-signals"){s.deferredSignals=true;continue;}
         if(arg=="--view-at" && i+1<argc){
@@ -5161,11 +5944,26 @@ int mainImpl(int argc, char** argv) {
 #ifdef LOGGER_ISOLATED
     if(s.terminal.keepBranches && (!s.effectsOnly || s.compact))return 2;
     if(s.retainInputs && (!s.effectsOnly || s.compact))return 2;
-    if(s.uiChoice && !s.localSource)return 2;
+    if(s.replay.enabled && (!s.compact || !s.localSource || !s.replayEpoch))return 2;
+    if(s.longTimers && !s.replay.enabled)return 2;
+    if(s.strictServices && (s.inferMembers || !s.localSource))return 2;
+    if(s.studioRestrictedGlobals && s.localSource)return 2;
+    if(s.inputAfterMs && !s.replay.enabled)return 2;
+    if((s.replayTickUs || s.frameHzSet) && !s.replayEpoch)return 2;
+    if(s.replayPeers && (!s.replayEpoch || !s.localSource))return 2;
+    if(!s.uiChoices.empty() && !s.localSource)return 2;
+    if((s.uiChoices.size()>1 || s.inspectNext) && !s.localSource)return 2;
     if(s.pooledRetry && (!s.compact || !s.localSource))return 2;
+    if(s.retainChunks && (!s.localSource || s.replay.enabled))return 2;
+    // A paired replay already reserves the pooled deadline for each worker.
+    // Pure Lua computation can consume it without a nested compilation.
+    if(s.longCompute && !(s.pooledRetry && s.replay.enabled))return 2;
+    if(s.pooledRetry && s.replay.enabled)s.cpuSeconds=s.longCompute?90.0:20.0;
     if(s.floatAngle && !s.compact)return 2;
     if(s.compact && (!s.effectsOnly || optimization!=1))return 2;
-    if(s.limit>(s.compact?4000000000u:s.effectsOnly?500000000u:50000000u))return 2;
+    const auto maxSteps=s.longCompute ? 24000000000ULL : s.pooledRetry && s.replay.enabled ? 8000000000ULL :
+        s.compact ? 4000000000u : s.effectsOnly ? 500000000u : 50000000u;
+    if(s.limit>maxSteps)return 2;
     if(s.effectsOnly){
         if(s.flow || string_view(argv[1])!="trace")return 2;
         s.summary=false;
@@ -5175,6 +5973,9 @@ int mainImpl(int argc, char** argv) {
 #endif
 #ifdef __linux__
     contentDigest::prepare();
+#ifdef LOGGER_ISOLATED
+    if(s.replay.enabled && !s.replay.open(contentDigest::gcry_md_map_name("SHA256"),s.longCompute))return 125;
+#endif
 #endif
 #ifdef _WIN32
     if (!installJobLimits()) return 3;
@@ -5183,10 +5984,21 @@ int mainImpl(int argc, char** argv) {
     // Cache the system time zone while /etc/localtime is still readable.
     // No guest input has been read. seccomp continues to deny file access.
     tzset();
-    if(string_view(argv[2])!="-" || !s.json || !prepareUnicode() || !isolateLogger(s.pooledRetry))return 125;
-    const string hostInfo=R"(,"isolation":"linux-seccomp-v1","optimization":)"+std::to_string(optimization)+
+    if(string_view(argv[2])!="-" || !s.json || !prepareUnicode() || !isolateLogger(s.pooledRetry,s.longCompute))return 125;
+    string hostInfo=string(R"(,"isolation":"linux-seccomp-v1")")+
+        (s.replay.enabled?string(R"(,"replay_summary":true)"):"")+
+        (s.replay.enabled?R"(,"replay_cpu_seconds":)"+std::to_string(int(s.cpuSeconds)):"")+
+        (s.longTimers?string(R"(,"long_timers":true)"):"")+
+        (s.strictServices?string(R"(,"strict_services":true)"):"")+
+        (s.studioRestrictedGlobals?string(R"(,"studio_restricted_globals":true)"):"")+
+        (s.inputAfterMs?R"(,"input_after_ms":)"+std::to_string(s.inputAfterMs):"")+
+        (s.replayPeers?R"(,"replay_peers":)"+std::to_string(s.replayPeers):"")+
+        (s.frameHzSet?R"(,"replay_frame_hz":)"+std::to_string(s.frameHz):"")+
+        (s.replayTickUs?R"(,"replay_tick_us":)"+std::to_string(s.replayTickUs):"")+
+        (s.replayEpoch?R"(,"replay_epoch_ms":)"+std::to_string(s.epochMs):"")+
         (s.pooledRetry?string(R"(,"pooled_retry":true)"):"")+
         (s.localSource?string(R"(,"local_source":true)"):"")+
+        (s.retainChunks?string(R"(,"retain_chunks":true)"):"")+
         (s.compact?string(R"(,"compact":true)"):"")+
         (s.floatAngle?string(R"(,"angle_sqrt":"float32")"):"")+
         (s.effectsOnly?",\"effects_only\":true,\"step_limit\":"+std::to_string(s.limit):"");
@@ -5241,8 +6053,12 @@ int mainImpl(int argc, char** argv) {
 #endif
     options.optimizationLevel = optimization;
     options.debugLevel = 2;
-    auto code = Luau::compile(source, options);
+    bool reused=false;
+    auto code=compileSource(source,options,reused);
+    if(reused)optimization=1;
 #ifdef LOGGER_ISOLATED
+    hostInfo+=R"(,"optimization":)"+std::to_string(optimization);
+    if(reused)hostInfo+=R"(,"local_register_reuse":true)";
     s.chunkOptions=&options;
     string().swap(source);
 #endif
@@ -5259,6 +6075,9 @@ int mainImpl(int argc, char** argv) {
 #endif
     // Keep the VM owner idle. Script entry points are resumable threads.
     L=lua_newthread(root);
+#ifdef LOGGER_ISOLATED
+    s.uiEntry=L;
+#endif
     s.initialHeap=s.heap;
     int status = luau_load(L, ("="+s.scriptPath).c_str(), code.data(), code.size(), 0);
     const bool loadFailed = status != 0;
@@ -5277,6 +6096,7 @@ int mainImpl(int argc, char** argv) {
         if(plan&&s.ir.enabled&&!s.ir.reason){
             TraceProgram snapshot=s.ir;
             staticIR=snapshot.staticPlan();
+            s.ir.needsPool=snapshot.needsPool;
             if(!snapshot.enabled)s.ir.windowed("static operand budget");
         }
 #ifdef LOGGER_ISOLATED
@@ -5304,15 +6124,27 @@ int mainImpl(int argc, char** argv) {
             if(probe=="true"||probe=="false")lua_pushboolean(L,probe=="true");
             else lua_pushinteger(L,std::atoi(probe.c_str()));
         }
+#ifdef LOGGER_ISOLATED
+        s.replay.active=s.replay.enabled;
+#endif
         status=lua_resume(L,nullptr,probe.empty()?0:1);
         finishSchedulingSlice(s,L);
+#ifdef LOGGER_ISOLATED
+        recordMainExit(L,status);
+#endif
         status=drainJobs(L,status);
 #ifdef LOGGER_ISOLATED
-        if(status==LUA_OK && !s.backgroundPending && offerButtonInput(s,"returned"))
+        while(status==LUA_OK && !s.backgroundPending && offerButtonInput(s,"returned"))
             status=drainJobs(L,status);
 #endif
         if (s.summary) report(L);
     }
+#ifdef LOGGER_ISOLATED
+    if(s.replay.active){
+        s.replay.active=false;
+        s.events=1; // only the start record has been serialized
+    }
+#endif
     if(!status && s.backgroundPending){
         const auto& next=*s.jobs.begin();
         auto id=taskId(next.second.co);
@@ -5337,7 +6169,8 @@ int mainImpl(int argc, char** argv) {
         else emit(L,"suspended","-- main thread still waiting",-1,s.ir.report());
     } else {
         string msg = lua_gettop(L) ? show(L, -1) : "nil";
-        emit(L, "error", !loadFailed && status == LUA_YIELD ? "-- execution yielded" : "-- error: " + msg,-1,missingMeta(s)+operationTail(L,s)+s.vm.report()+s.ir.report());
+        const string site=!loadFailed && status==LUA_ERRRUN ? failureSite(L) : string();
+        emit(L, "error", !loadFailed && status == LUA_YIELD ? "-- execution yielded" : "-- error: " + msg,-1,missingMeta(s)+site+operationTail(L,s)+s.vm.report()+s.ir.report());
     }
     lua_close(root);
     return status ? 1 : 0;
@@ -5425,6 +6258,11 @@ void loggerResume(lua_State* parent,lua_State* co,int status,bool wrap,int nargs
 }
 
 #ifdef LOGGER_ISOLATED
+void loggerBufferWrite(lua_State* L,unsigned length,unsigned offset,unsigned width,unsigned value) noexcept {
+    auto* s=static_cast<Session*>(L->global->cb.userdata);
+    if(s&&s->replay.active)s->replay.integerWrite(length,offset,width,value);
+}
+
 // Called only by the pinned, staged interpreter. This path may not allocate,
 // advance the VM, change savedpc or invoke a guest. Returning false delegates
 // the same instruction to step() with the VM's normal protected debug frame.
@@ -5438,9 +6276,23 @@ void loggerCompactCall(const lua_State* L,Instruction instruction) noexcept {
     auto* s=static_cast<Session*>(L->global->cb.userdata);
     if(s && s->compact)s->countBuiltin(L,instruction);
 }
+void loggerCompactNilCall(lua_State* L,const Instruction* pc) noexcept {
+    auto* s=static_cast<Session*>(L->global->cb.userdata);
+    if(!s||!s->steps||!s->compact)return;
+    auto f=L->ci;
+    auto& slot=s->trail[(s->steps-1)%Session::trailSize];
+    slot={reinterpret_cast<uintptr_t>(L->userdata),f->p->bytecodeid,int(pc-f->p->code),
+          0,int(f-L->base_ci),*pc};
+    slot.operands(f,*s,int(L->top-f->base));
+}
+void loggerTableReturn(const lua_State* L,const Instruction* pc,int count) noexcept {
+    auto* s=static_cast<Session*>(L->global->cb.userdata);
+    if(s)s->noteTableReturn(L,pc,count);
+}
 bool loggerMeterStep(lua_State* L,const Instruction* pc) noexcept {
     auto* s=static_cast<Session*>(L->global->cb.userdata);
-    if(!s || s->compact || !s->effectsOnly || s->details.due(s->steps+1,*pc) || s->vm.due(s->steps+1) || s->sources.activeUntil || s->steps>=s->limit || (s->steps&65535)==0 ||
+    if(s&&s->json&&s->origins.active(s->steps+1))return false;
+    if(!s || s->compact || !s->effectsOnly || s->details.active(s->steps+1) || s->vm.due(s->steps+1) || s->sources.activeUntil || s->steps>=s->limit || (s->steps&65535)==0 ||
        (!s->scheduled.empty() && s->scheduled.count(L)))return false;
     auto frame=L->ci;
     auto p=frame->p;
@@ -5459,6 +6311,7 @@ bool loggerMeterStep(lua_State* L,const Instruction* pc) noexcept {
     slot.operands(frame,*s,int(L->top-frame->base));
     ++s->steps;
     if(s->json)s->terminal.observe(frame,slot.thread,slot.depth,offset,word,s->steps);
+    if(s->dynamic)s->dynamic->visit(L,word,offset,s->steps);
     auto op=LUAU_INSN_OP(word);
     s->coverage.observe(p->bytecodeid,offset,op,s->steps,frame,word);
     bool call=op==LOP_CALL || op==LOP_CALLFB;

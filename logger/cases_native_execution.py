@@ -10,6 +10,49 @@ EXE = ROOT / ".build/native" / ("karity-logger.exe" if os.name == "nt" else "kar
 
 
 class ExecutionCases:
+    def test_mutations_and_origin_returns(self):
+        for change,expected in [
+            ('local other=t;other[0]=NewValue','NewValue'),
+            ('rawset(t,0,NewValue)','NewValue'),
+            ('table.clear(t)',None),
+            ('local function get() return NewValue end;t[0]=get()','NewValue'),
+            ('local function put(v) t[0]=v end;put(NewValue)','NewValue'),
+            ('coroutine.wrap(function() local x=1 end)()','OldValue'),
+            ('local n=0;for i=1,60000 do n+=i end;t[0]=NewValue','NewValue')]:
+            with self.subTest(change=change):
+                self.trace('pcall(function() local t={};t[0]=OldValue;'+change+';t[0]({a=1,b={4}}) end)')
+                row,=[r for r in self.rows if r['event']=='protected_error']
+                self.assertEqual(row.get('nil_origins',[{}])[-1].get('key'),expected)
+                self.assertIn('{["a"] = 1, ["b"] = {[1] = 4}}',row['failed_call'])
+
+    def test_nil_slot_history(self):
+        self.trace('''local function fail()
+    local t={}
+    t[0]=MissingFirst
+    t[0]=MissingLast
+    t[0]("text")
+end
+pcall(fail)
+pcall(function()
+    local t={}
+    t[0]=MissingFirst
+    t[0]=nil
+    t[0]("another")
+end)''')
+        first,cleared=[r for r in self.rows if r['event']=='protected_error']
+        self.assertEqual([x['key'] for x in first['nil_origins']],['MissingFirst','MissingLast'])
+        self.assertNotIn('nil_origins',cleared)
+
+    def test_caught_call(self):
+        self.trace('''local changed=false
+local t=setmetatable({},{__tostring=function() changed=true end})
+pcall(function() MissingHandler("example", 7, false, nil, t) end)
+pcall(error,"attempt to call a nil value")
+assert(not changed)''')
+        real,fake=[r for r in self.rows if r['event']=='protected_error']
+        self.assertEqual(real.get('failed_call'),'MissingHandler("example", 7, false, nil, <table>)')
+        self.assertNotIn('failed_call',fake)
+
     def test_action_events(self):
         self.trace((ROOT / "action_events_test.luau").read_text(encoding="utf8"))
 

@@ -37,7 +37,7 @@ inline bool restrictLoggerFiles(){
 
 // Only a dedicated pipe pair is shared with the parent. No paths are opened
 // after entering the filter, even when the compiler rejects its input.
-inline bool isolateLogger(bool pooledRetry=false){
+inline bool isolateLogger(bool pooledRetry=false, bool longCompute=false){
     // Initialize the C++ unwinder before locking down the single thread.
     try { throw 1; } catch(int) {}
     struct stat a{}, b{};
@@ -57,7 +57,7 @@ inline bool isolateLogger(bool pooledRetry=false){
         rlimit l{n,n};
         return setrlimit(static_cast<__rlimit_resource_t>(kind),&l)==0;
     };
-    if(!limit(RLIMIT_AS,256ul<<20)||!limit(RLIMIT_CPU,pooledRetry ? 22 : 12)||!limit(RLIMIT_CORE,0)||
+    if(!limit(RLIMIT_AS,256ul<<20)||!limit(RLIMIT_CPU,longCompute && pooledRetry ? 92 : pooledRetry ? 22 : 12)||!limit(RLIMIT_CORE,0)||
        !limit(RLIMIT_FSIZE,0)||!limit(RLIMIT_NOFILE,2)||!limit(RLIMIT_NPROC,0))return false;
     constexpr unsigned deny=SECCOMP_RET_ERRNO|EPERM;
 #define LOAD_FIELD(field) BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(seccomp_data,field))

@@ -118,7 +118,7 @@ class FlowTests(unittest.TestCase):
 
     def test_integrated_app_saves_and_reloads_project(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / 'saved.lua'
+            target = Path(directory).resolve() / 'saved.lua'
             target.write_text('local answer = 42\n', encoding='utf-8')
             app = IntegratedApplication()
             try:

@@ -11,6 +11,9 @@ from luare import IntegratedApplication, make_app_server
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
+    "local-limit": "local x=1;\n"*201,
+    "loaded-source": "return 1",
+    "loaded-legacy": "return 1",
     "logger": 'print("test")',
     "literals": "local n=1\nprint(n)\n",
     "structured": "local n=1\nprint(n)\nwarn(n)\n",
@@ -165,7 +168,10 @@ def main(native_trace=False):
     try:
         cases={"native-control":'local function run(n)\n    if n<2 then\n        print("small")\n    elseif n==2 then\n        print("two")\n    else\n        print("large")\n    end\n    print("done")\nend\nfor i=1,3 do run(i) end\nlocal j=0\nwhile j<3 do\n    j+=1\n    print(j)\nend\nrepeat\n    j-=1\n    print(j)\nuntil j==0\nprint("end")\nlocal a,b=false,true\nif a or b then print("either") end\nif b and a then print("both") else print("single") end\nlocal p=Instance.new("Part")\nif p:IsA("BasePart") then print("base") end\nfor i=3,1,-1 do p.Reflectance=i print(i) end\nlocal k=3\nwhile k>0 do print(k) k-=1 end',"native-path":'local n=4\nif n<5 then print("chosen") else print("other") end\nlocal p=Instance.new("Part")\nlocal m=p.Mass\nif m>0 then print("mass") end\nlocal b=p.Mass\nb=n\nif b>0 then print("near") end',"native-linked":'local p=Instance.new("Part")\np.BrickColor=BrickColor.Red()\nprint(p.Color)',"native-geometry":'local p=Instance.new("Part",workspace)\np.CFrame=CFrame.new(2,3,4)*CFrame.Angles(0,1,0)\nprint(p.CFrame.Position)\nlocal a=Vector3.new(3,4,0)\nprint(a:Dot(a))\np.Size=Vector3.new(1,2,3)\np.CustomPhysicalProperties=PhysicalProperties.new(2,0,0)\nprint(p.Mass)\nRandom.new(-3.75)\nRandom.new()\nRandom.new(123):Shuffle({4,4,4})\ncoroutine.resume(coroutine.create(function() error("nested failure") end))',"native-summary":NATIVE_SOURCE,"native-flow":NATIVE_SOURCE,"native-limit":NATIVE_LIMIT_SOURCE} if native_trace else SOURCES
         if native_trace:
+            cases["native-clean"] = 'for i=1,40 do print(1234) end'
             cases["native-fragments"] = 'local x=4\nlocal total=x*7\nprint(total)\nerror("stop",0)'
+            cases["native-program"] = ('local i=0 while i<4 do i+=1 if (i<3 and i>0) or i==4 '
+                                       'then print(i) else break end end')
             cases["native-dense"] = ('local function choose(x) ' +
                 ' '.join(f'if x<{i} then x=x+1 end' for i in range(200)) +
                 ' return x end print(choose(10))')

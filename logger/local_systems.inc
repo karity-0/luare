@@ -45,7 +45,7 @@ int stats(lua_State* L,string_view k,const string& path){
         }
         lua_pushinteger(L,n);
     }else if(k=="FrameTime" || k=="HeartbeatTime" || k=="HeartbeatTimeMs")
-        lua_pushnumber(L,(k=="HeartbeatTimeMs"?1000.:1.)/60.);
+        lua_pushnumber(L,(k=="HeartbeatTimeMs"?1000.:1.)/s.frameHz);
     else if(k=="DataReceiveKbps" || k=="DataSendKbps" || k=="ContactsCount" ||
             k=="PhysicsReceiveKbps" || k=="PhysicsSendKbps" || k=="PhysicsStepTime" ||
             k=="PhysicsStepTimeMs")lua_pushnumber(L,0);

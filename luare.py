@@ -718,7 +718,10 @@ class DesktopApi:
             action="trace"
         if action not in ("check", "trace"):
             return {"error": "Unknown Luau action"}
-        if isolation not in ("","isolated-luau","isolated-53") or (isolation and action!="trace"):
+        guest=isolation=="isolated-guest"
+        if guest:
+            isolation="isolated-luau"
+        if isolation not in ("","isolated-luau","isolated-luau-strict","isolated-53","isolated-53-legacy") or (isolation and action!="trace"):
             return {"error":"Unknown isolated trace request"}
         if not isinstance(run_id,str) or len(run_id)>80:
             return {"error":"Invalid trace identifier."}
@@ -735,7 +738,11 @@ class DesktopApi:
                     if not confirm or not confirm("Run isolated trace?",
                             f"Run {path.name} using the Linux seccomp worker ({isolation})? "
                             + ("Explore branches in up to 8 fresh workers with different seeds and scalar input arguments. " if explore else
-                               "Button handlers may run in separate simulated input replays. " if isolation=="isolated-luau" else "")
+                               "Reports can include source compiled by loadstring. Button handlers may run in separate simulated input replays. " if isolation in ("isolated-luau","isolated-luau-strict") else
+                               "Lua 5.3 with legacy APIs enables guest function environments and limited text-only loadstring. Reports can include loaded source. " if isolation=="isolated-53-legacy" else
+                               "If the local variable limit is exceeded, a separate diagnostic copy may be compiled without running it. ")
+                            + ("Guest APIs use an in-memory filesystem, offline requests and a 1 ms clock step. " if guest else "")
+                            + ("Service fields must be declared or present in the local tree. " if isolation=="isolated-luau-strict" else "")
                             + "File and network access are denied. OS isolation reduces risk but cannot guarantee safety."):
                         return {"error":"Execution cancelled."}
                 elif not confirm or not confirm("Run Luau code?",
@@ -748,7 +755,10 @@ class DesktopApi:
                     return {"error": "Target changed. Reopen the file."}
             if action=="trace":
                 result=(luau_backend.collect_isolated(source,isolation,cancel=token[1],explore=True) if explore else
-                        luau_backend.collect_isolated(source,isolation,cancel=token[1]) if isolation else
+                        luau_backend.collect_isolated(source,isolation,cancel=token[1],profile={"executor":"executor"},
+                                                      replay_tick_us=1000,retain_chunks=True) if guest else
+                        luau_backend.collect_isolated(source,isolation,cancel=token[1],retain_chunks=isolation in ('isolated-luau','isolated-luau-strict'),
+                                                      diagnose_locals=isolation=='isolated-53') if isolation else
                         luau_backend.collect(source,action,summary=summary,cancel=token[1]))
                 with self._app.lock:
                     if source is not self._app._snapshot:

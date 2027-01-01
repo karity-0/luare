@@ -18,6 +18,62 @@ function callTail(row,verbose=false){
   return lines;
 }
 
+// A sampled execution can include a different worker from the static
+// archive. Keep its keys and result tuples local to the source recording.
+function recordedOperands(ops,dynamic){
+  const keys=new Map(),returns=[];
+  let linked=0;
+  function literal(x,op){
+    if(typeof x==='number'){
+      const p=ops[x];
+      if(!p||p.thread!==op.thread||p.id>=op.id||p.want!==1||
+         !Array.isArray(p.result)||p.result.length!==1)return;
+      x=p.result[0];
+    }
+    if(typeof x!=='string')return;
+    if(/^(true|false|nil)$/.test(x)||/^"(?:[^"\\]|\\.)*"$/.test(x))return x;
+    if(/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(x)&&Number.isFinite(Number(x)))return x;
+  }
+  for(const op of ops){
+    if(!op?.args)continue;
+    const {proto,pc,kind,tick}=op;
+    if(kind==='return'&&op.args.length){
+      const values=op.args.map(v=>literal(v,op));
+      if(values.every(v=>v!==undefined))returns.push({proto,pc,tick,values});
+    }else if(kind==='read'||kind==='write'){
+      const key=literal(op.args[1],op);
+      if(key===undefined||key==='nil')continue;
+      const id=[proto,pc,kind,key].join('/');
+      let entry=keys.get(id);
+      if(!entry){
+        entry={proto,pc,kind,key,tick,hits:0};
+        keys.set(id,entry);
+      }
+      entry.hits++;
+      if(typeof op.args[1]==='number')linked++;
+    }
+  }
+  if(dynamic){
+    const recorded=new Set(returns.map(x=>[x.proto,x.pc,x.tick].join('/')));
+    for(const c of dynamic.calls){
+      if(!c.retc||c.retc!==c.results.length||!c.results.every(v=>literal(v)!==undefined))continue;
+      const id=[c.target,c.ret,c.end].join('/');
+      if(recorded.has(id))continue;
+      recorded.add(id);
+      returns.push({proto:c.target,pc:c.ret,tick:c.end,values:c.results,caller:c.proto,callPC:c.pc});
+    }
+    returns.sort((a,b)=>a.tick-b.tick);
+    for(const x of dynamic.accesses){
+      if(!['R','W'].includes(x.kind)||literal(x.key)===undefined)continue;
+      const kind=x.kind==='R'?'read':'write';
+      const id=[x.proto,x.pc,kind,x.key].join('/');
+      // The same read may be in both channels. Add only new site/key pairs.
+      if(!keys.has(id))keys.set(id,{proto:x.proto,pc:x.pc,kind,key:x.key,tick:x.tick,hits:1});
+    }
+  }
+  return {keys:[...keys.values()],linked,returns};
+}
+
 // Native trace schema v1. Integer operands refer to earlier producers by
 // one-based operation number. All literal operands are already Luau text.
 function decodeExecution(rows) {
@@ -370,7 +426,80 @@ function executionBlocks(rows, trace=false, expand=false) {
     }else for(let at=j+1;at<end;at++)view.push(blocks[at]);
     j=end-1;
   }
-  return view;
+  return typeof foldRecordedCycles==='function'?foldRecordedCycles(view,rows):view;
 }
 
-if (typeof module === 'object' && module.exports) module.exports = {executionBlocks};
+// Version 1 is a single worker's evidence. Never join object numbers
+// across workers, or infer a constant result from a sampled invocation.
+function recoverDynamicTrace(raw){
+  if(raw?.version!==1||!Array.isArray(raw.calls)||raw.calls.length>1024||
+     !Array.isArray(raw.accesses)||raw.accesses.length>2048)return null;
+  const nat=x=>Number.isSafeInteger(x)&&x>=0;
+  if(!['visited','started','completed','merged','reads','writes','unconfirmed','idDrops','skippedList'].every(k=>nat(raw[k]))||
+     raw.completed>raw.started||raw.merged>raw.completed||typeof raw.sampled!=='boolean'||typeof raw.clipped!=='boolean')return null;
+  const scalar=v=>/^(?:true|false|nil|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|"(?:[^"\\\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ufeff\u061c\u200e\u200f]|\\(?:\d{3}|[abfnrtv"\\]))*")$/.test(v);
+  const value=v=>typeof v==='string'&&v.length<=170&&(scalar(v)||/^(?:table#\d+|fn\d+|<(?:native|unknown|table|string:\d+|nonfinite)>)$/.test(v));
+  const tuple=(xs,n)=>Array.isArray(xs)&&xs.length===Math.min(n,6)&&xs.every(value);
+  const calls=[],accesses=[],sites=new Map();
+  let retained=0;
+  for(const row of raw.calls){
+    if(!Array.isArray(row)||row.length!==13)return null;
+    const [tick,end,thread,proto,pc,target,ret,argc,retc,args,results,hits,last]=row;
+    if(![tick,end,thread,proto,pc,target,ret,argc,retc,hits,last].every(nat)||!hits||!tick||
+       end<=tick||last<end||!tuple(args,argc)||!tuple(results,retc))return null;
+    const call={tick,end,thread,proto,pc,target,ret,argc,retc,args,results,hits,last};
+    calls.push(call);
+    retained+=hits;
+    const key=proto+'/'+pc;
+    if(!sites.has(key))sites.set(key,{targets:new Set(),examples:[]});
+    const site=sites.get(key);
+    site.targets.add(target);
+    site.examples.push(call);
+  }
+  if(retained>raw.completed||raw.calls.length>raw.completed-raw.merged)return null;
+  for(const row of raw.accesses){
+    if(!Array.isArray(row)||row.length!==9)return null;
+    const [tick,thread,proto,pc,kind,id,key,before,after]=row;
+    if(![tick,thread,proto,pc,id].every(nat)||!tick||!id||!['R','W','U','S'].includes(kind)||
+       ![key,before,after].every(value))return null;
+    accesses.push({tick,thread,proto,pc,kind,id,key,before,after});
+  }
+  const writes=accesses.filter(x=>x.kind==='W'||x.kind==='S').length;
+  if(writes>raw.writes||accesses.length-writes>raw.reads)return null;
+  const observed=new Map(),links=[];
+  const partial=raw.sampled||raw.clipped||!!(raw.idDrops||raw.skippedList||raw.unconfirmed);
+  // These are matching observations, never a proof of the last writer.
+  // The same upvalue can have different register indices in two closures.
+  for(const x of accesses.sort((a,b)=>a.tick-b.tick)){
+    const shared=x.kind==='U'||x.kind==='S';
+    if(!shared&&!scalar(x.key))continue;
+    const key=shared?'u'+x.id:'t'+x.id+'/'+x.key;
+    if(x.kind==='S'||x.kind==='W')observed.set(key,x);
+    else{
+      const source=observed.get(key);
+      if(source&&source.tick<x.tick&&source.after===x.after&&(scalar(x.after)||x.after.startsWith('table#'))){
+        x.source=source;
+        links.push(x);
+      }else observed.delete(key);
+    }
+  }
+  const at=x=>'fn'+x.proto+' @'+x.pc;
+  const list=(xs,n)=>xs.join(', ')+(n>xs.length?', … ('+n+' total)':'');
+  const blocks=[{text:'-- Observed Luau calls and state · '+retained+' paired calls · '+links.length+
+    ' matching reads'+(partial?' · partial recording':'')+'\n-- Per-run examples only. Matching values do not prove the last writer.'}];
+  for(const x of [...calls,...accesses].sort((a,b)=>a.tick-b.tick)){
+    let text;
+    if(x.args){
+      text='fn'+x.target+'('+list(x.args,x.argc)+') → ('+list(x.results,x.retc)+') @'+x.ret+
+        (x.hits>1?' · ×'+x.hits+' through step '+x.last:'');
+    }else{
+      const name=x.kind==='U'||x.kind==='S'?'upvalue#'+x.id+' (slot '+x.key+')':'table#'+x.id+'['+x.key+']';
+      text=x.kind==='S'||x.kind==='W'?name+' = '+x.after+' (was '+x.before+')':
+        name+' → '+x.after+(x.source?' · matches '+at(x.source)+' step '+x.source.tick:'');
+    }
+    blocks.push({text:'-- '+x.tick+' T'+x.thread+' · '+at(x)+' · '+text,proto:x.proto,pc:x.pc,tick:x.tick});
+  }
+  return {calls,accesses,sites,links,blocks,writes,retained,partial,merged:raw.merged,completed:raw.completed};
+}
+
+if (typeof module === 'object' && module.exports) module.exports = {executionBlocks,recoverDynamicTrace};

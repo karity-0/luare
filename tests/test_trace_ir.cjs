@@ -3,7 +3,7 @@ const fs = require('node:fs'), path = require('node:path'), os = require('node:o
 const assert = require('node:assert/strict'), vm = require('node:vm');
 const {execFileSync} = require('node:child_process');
 const js = fs.readFileSync(path.join(__dirname,'..','ui','trace_ir.js'),'utf8');
-const api = vm.runInNewContext(js+'\n;({mergeTraceCoverage,liftTraceIR,renderTraceIR,decompileTrace})');
+const api = vm.runInNewContext(js+'\n;({mergeTraceCoverage,liftTraceIR,renderTraceIR,optimizeTraceIR,decompileTrace,recoverProgram,openTraceIndex})');
 const logger = process.env.LUARE_LOGGER || path.resolve(__dirname,'../logger/.build/native',process.platform==='win32'?'karity-logger.exe':'karity-logger');
 const dir=fs.mkdtempSync(path.join(os.tmpdir(),'luare-ir-'));
 function run(source,seed=1){
@@ -15,6 +15,12 @@ function run(source,seed=1){
   return rows;
 }
 const cases=[
+...['a and b and c','a or b or c','a or b and c','a and b or c'].map(test=>[
+  'local function choose(a,b,c) if '+test+' then print("yes") else print("no") end end '+
+  Array.from({length:8},(_,i)=>'choose('+[1,2,4].map(bit=>!!(i&bit)).join(',')+')').join(' '),
+  ['if '+test+' then']]),
+['local function f(n) local s=0 while n>0 and n<10 do s+=n n-=1 end return s end print(f(4),f(11))',['while 0 < n and n < 10 do']],
+['local function g(a,b,c) return function(n) local s=0 for i=1,n do if a and b and c then s+=i else s-=1 end end return s end end print(g(true,true,true)(4),g(true,false,true)(4))',['return function(n)','for i = 1, n do','if a and b and c then']],
 ["local function show(n)\n    if n < 3 then\n        print(\"small\", n * 2)\n    elseif n == 3 then\n        warn(\"middle\",n)\n    else\n        print(\"large\",n+1)\n    end\nend\nfor i=1,5 do show(i) end\nlocal i=1\nwhile i<=4 do\n    print(i)\n    i+=1\nend",['local function show(n)','elseif n == 3 then','n * 2','for i = 1, 5 do','while i <= 4 do']],
 ["local p = Instance.new(\"Part\")\np.Name = \"Sample\"\nlocal function report(a,b)\n    local z = a*b+1\n    print(\"z\",z)\n    return z\nend\nlocal y = report(3,2)\nif y > 0 then print(y) else warn(\"no\") end\nlocal i = 0\nrepeat\n    i += 1\n    print(i)\nuntil i >= 3\nfor _,v in ipairs({1,2,3}) do print(v) end\np:Destroy()",['-- not observed','repeat','until','for _, v in ipairs','p:Destroy()']],
 ['local function f(x) return x*2,nil,x-1 end local a,b,c=f(8) print(a,b,c) print(f(7))',['local a, b, c = f(8)','print(f(7))']],
@@ -63,6 +69,16 @@ const cases=[
 const effects=rows=>rows.filter(r=>['output','write','call','read','blocked','protected_error'].includes(r.event)).map(r=>r.code);
 let errors=0;
 try{
+  const single=run('local function pair() return 1,2 end local function f() local tmp=pair() return tmp end print(select("#",f()),f())');
+  const ir=api.liftTraceIR(single.at(-1).trace_ir);
+  const compact=api.renderTraceIR(api.optimizeTraceIR(ir),single).map(b=>b.text).join('\n');
+  assert.ok(compact.includes('return (pair())')&&!compact.includes('local tmp'));
+  assert.deepEqual(effects(run(compact)),effects(single));
+  for(const [source] of cases.slice(0,6)){
+    const rows=run(source);
+    const recovered=api.recoverProgram(rows.at(-1).trace_ir,null,0);
+    for(const output of [recovered.text,recovered.replay])assert.deepEqual(effects(run(output)),effects(rows));
+  }
   for(const [i,[source,checks]] of cases.entries()){
     let rows,code;
     try{
@@ -93,6 +109,27 @@ try{
   const broken=JSON.parse(before);
   broken[0].at(-1).trace_ir.functions[0].ops[1][4]='?';
   assert.throws(()=>api.mergeTraceCoverage(broken));
+  // Exercise whole-program emission with nil-bearing results, reference
+  // updates and forwarded captures, including repeated calls to the closure.
+  const closureCases=[
+    'local function result(n) local t=1-1 for i=2-1,n do if i%(4+42-44)==1-1 then t=t+i else t=t-(2-1) end end return t end print(result(0),result(5),result(8))',
+    'local function pick(n) local v=2 if n then v=5 else v=7 end return v+8 end print(pick(true),pick(false))',
+    'local function loop(n) local total=0 repeat total+=n n-=1 until n<=0 return total end print(loop(1),loop(4))',
+    'local function read(n) local t={} for i=1,n do t[i]=function() return i end end return t[1](),t[n]() end print(read(4))',
+    'local n=1 local b=n local function change() n=9 end change() print(n+b,b,n)',
+    'local mt={__mul=function(_,n) print("mul",n) return 5 end} local x=setmetatable({},mt) local unused=x*0 print("done")',
+    'local function rest() print("rest") return nil,3,nil end local function recv(...) print(select("#",...),...) end local target=setmetatable({},{__index=function(_,k) print(k) return recv end}) target.fn(1,rest())',
+    'local function pass(f,...) return f("prefix",...) end local function log(...) print(select("#",...),...) end pass(log,1,nil,3,nil) pass(log)',
+    'local function pair() return 4,nil,9 end local function size(...) return select("#",...) end local t={} t[1]=pair() print(size((pair())),size(pair()),size(pair(),0),t[1])',
+    'local a,b,c,d,e,f,g=1,2,3,4,5,6,7 local function outer() return function(n) a+=n return a+b+c+d+e+f+g end end local k=outer() print(k(2),a,k(3),a)',
+    'local t={} local i=1 local function nextValue() i=2 return 8,9 end t[i]=nextValue() print(i,t[1],t[2])'
+  ];
+  for(const fixture of closureCases){
+    const original=run(fixture),tail=original.at(-1);
+    const index=tail.ir_index?api.openTraceIndex(tail.ir_index):null;
+    const code=api.recoverProgram(index?null:tail.trace_ir,index,0).text;
+    assert.deepEqual(effects(run(code)),effects(original));
+  }
   assert.equal(errors,0);
-  console.log(cases.length+' Luau round trips passed');
+  console.log((cases.length+closureCases.length)+' Luau round trips passed');
 }finally{fs.rmSync(dir,{recursive:true,force:true});}
